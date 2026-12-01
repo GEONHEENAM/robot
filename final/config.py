@@ -86,3 +86,13 @@ STT_MIN_SECONDS = 0.4  # 이보다 짧은 녹음은 무시 (버튼 실수)
 TTS_ENABLED = True  # GUI 시작 시 음성 응답 켜기 (GUI 체크박스로도 끄고 켤 수 있음)
 TTS_RATE = 0  # 말하기 속도 -10(느림) ~ 10(빠름)
 TTS_VOLUME = 100  # 0 ~ 100
+
+# ============================================================
+# 손가락으로 가리켜 집기 (7단계, pointing.py)
+#   손 모델: 저장소 맨 위 models/hand_landmarker.task (python tools/download_hand_model.py)
+# ============================================================
+HAND_MODEL_FILE = BASE_DIR.parent / "models" / "hand_landmarker.task"
+POINT_DWELL_S = 3.0  # 검지로 같은 막대를 이만큼 가리키면 선택
+POINT_CLEAR_S = 1.5  # 승인 뒤 손이 화면에서 이만큼 안 보여야 로봇 출발
+POINT_MARGIN_PX = 20  # 손끝이 막대 가장자리에서 이 픽셀 안이면 "가리킴"
+POINT_AMBIG_PX = 12  # 두 막대까지 거리 차이가 이보다 작으면 애매 → 선택 안 함

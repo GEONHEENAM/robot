@@ -10,6 +10,10 @@
     Space를 누르고 있는 동안 녹음 → 떼면 Vosk 인식(stt.py). 텍스트 입력란도 같은 경로.
     정렬은 PICK을 여러 번 보내며, 매번 새 스냅샷에서 다음 막대를 다시 찾는다.
   - 음성 응답 (tts.py): 계획을 말로 되묻고 결과를 알려준다. [음성 응답] 체크박스로 끄기.
+  - 손가락으로 가리켜 집기 (7단계, pointing.py): [가리켜 집기]를 켜면
+    검지로 막대를 3초 가리킴 → 선택 → 브이 1초 = 승인 / 손바닥 1초 = 취소
+    → 손이 화면에서 1.5초 안 보이면 새 스냅샷으로 막대 위치를 다시 확인한 뒤 PICK.
+    이 모드가 켜져 있으면 음성·버튼으로 승인한 계획도 손이 빠질 때까지 출발하지 않는다.
 
 로봇 없이 테스트
   1) python fake_robot.py
@@ -40,10 +44,11 @@ import time
 
 import config
 import cv2
+import pointing
 import stt
 import tts
 from intent import is_cancel, is_confirm, parse
-from planner import make_plan, rematch
+from planner import Plan, Step, make_plan, rematch
 from PyQt6.QtCore import QEvent, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QFont, QImage, QPixmap
 from PyQt6.QtNetwork import QAbstractSocket, QTcpSocket
@@ -153,8 +158,10 @@ def mb_call(fn, *args, **kw):
 class CameraWorker(QThread):
     """프레임 읽기 + 막대 검출을 GUI 스레드 밖에서 수행한다."""
 
-    frame_ready = pyqtSignal(object, object, object, float, float)  # frame, sticks, mask, 시각, fps
+    # frame, sticks, mask, 손(HandFrame 또는 None), 시각, fps
+    frame_ready = pyqtSignal(object, object, object, object, float, float)
     status = pyqtSignal(str)
+    hands_status = pyqtSignal(str, bool)  # 손 인식 켜짐/실패 메시지, 성공 여부
     mapper_ready = pyqtSignal(object)
     failed = pyqtSignal(str)
 
@@ -165,6 +172,22 @@ class CameraWorker(QThread):
         self.undistort = Undistorter()
         self.mapper = None
         self._running = False
+        self.want_hands = False  # GUI가 바꾸면 다음 프레임부터 반영 (모델은 이 스레드에서 만든다)
+        self.hands = None
+        self.hand_connections = []
+
+    def _sync_hands(self):
+        if self.want_hands and self.hands is None:
+            try:
+                self.hands = pointing.HandTracker(config.HAND_MODEL_FILE)
+                self.hand_connections = self.hands.connections
+                self.hands_status.emit("손 인식 켜짐 (MediaPipe)", True)
+            except Exception as e:
+                self.want_hands = False
+                self.hands_status.emit(f"손 인식을 켤 수 없음: {e}", False)
+        elif not self.want_hands and self.hands is not None:
+            self.hands.close()
+            self.hands = None
 
     def set_params(self, params):
         self.detector.params = params  # 참조 교체만 하므로 스레드 간 공유해도 안전
@@ -202,13 +225,24 @@ class CameraWorker(QThread):
                     self.mapper = load_mapper(frame.shape[1], frame.shape[0])
                     self.mapper_ready.emit(self.mapper)
                 sticks, mask = self.detector.detect(frame, self.mapper)
+                self._sync_hands()
+                hand = None
+                if self.hands is not None:
+                    try:
+                        hand = self.hands.detect(frame, ts)
+                    except Exception as e:  # 손 인식 오류로 카메라까지 멈추지 않게
+                        self.want_hands = False
+                        self.hands_status.emit(f"손 인식 오류로 끔: {e}", False)
                 dt = ts - t_prev
                 t_prev = ts
                 if dt > 0:
                     fps = 0.9 * fps + 0.1 * (1.0 / dt)
-                self.frame_ready.emit(frame, sticks, mask, ts, fps)
+                self.frame_ready.emit(frame, sticks, mask, hand, ts, fps)
         finally:
             cap.release()
+            if self.hands is not None:
+                self.hands.close()
+                self.hands = None
 
 
 # ========================= STT 스레드 =========================
@@ -280,6 +314,24 @@ class MainWindow(QWidget):
         self.stt_worker = None
         self.stt_loader = None
         self.tts = tts.Speaker()  # 음성 응답 (말하는 동안에도 GUI는 멈추지 않음)
+
+        # --- 손가락으로 가리켜 집기 (7단계) ---
+        self.point_on = False
+        self.pointer = pointing.PointSelector(
+            dwell_s=config.POINT_DWELL_S,
+            clear_s=config.POINT_CLEAR_S,
+            margin_px=config.POINT_MARGIN_PX,
+            ambig_px=config.POINT_AMBIG_PX,
+        )
+        self.hand = None  # 마지막 손 인식 결과 (HandFrame)
+        self.hand_present = False  # 손이 화면에 있음 (잠깐 놓쳐도 POINT_CLEAR_S 동안은 있다고 봄)
+        self.hand_last_seen = 0.0
+        self.hand_dirty_ts = 0.0  # 마지막으로 손이 빠져나간 시각: 이보다 오래된 스냅샷은 못 믿음
+        self.exec_wait = None  # 손이 빠지길 기다리는 실행: "plan" | "seq" | None
+        self.point_block_said = False  # "지금은 가리켜도 안 됨" 안내를 손이 들어온 동안 한 번만
+        self.point_block_since = None
+        self.busy_hand_warned = False
+        self.last_point_refresh = 0.0
 
         # --- 위치 표시 (퀴즈3과 동일) ---
         self.base_xyz = self.base_joint = None
@@ -429,6 +481,15 @@ class MainWindow(QWidget):
         self.tts_status = QLabel(tts_text)
         vg.addWidget(self.tts_chk, 6, 0, 1, 2)
         vg.addWidget(self.tts_status, 6, 2, 1, 2)
+        self.point_chk = QCheckBox(f"손가락으로 가리켜 집기 ({config.POINT_DWELL_S:.0f}초)")
+        self.point_chk.setToolTip(
+            "검지로 막대를 가리키고 유지 → 브이 = 승인, 손바닥 = 취소.\n"
+            "승인해도 손이 화면에서 빠진 뒤에만 로봇이 출발한다."
+        )
+        self.point_status = QLabel("가리키기: 꺼짐")
+        self.point_status.setWordWrap(True)
+        vg.addWidget(self.point_chk, 7, 0, 1, 2)
+        vg.addWidget(self.point_status, 7, 2, 1, 2)
 
         # ---------------- 오른쪽 4: 검출 목록 ----------------
         det_box = QGroupBox("검출 목록 (스냅샷 기준)")
@@ -690,6 +751,7 @@ class MainWindow(QWidget):
         self.btn_confirm.clicked.connect(self.execute_plan)
         self.btn_cancel.clicked.connect(self.cancel_plan)
         self.tts_chk.toggled.connect(self.tts.set_enabled)
+        self.point_chk.toggled.connect(self.on_point_toggled)
 
         self.btn_hist_save.clicked.connect(self.save_history)
         self.btn_hist_clear.clicked.connect(lambda: self.hist_table.setRowCount(0))
@@ -727,7 +789,13 @@ class MainWindow(QWidget):
 
     def update_buttons(self):
         # 정렬 같은 연속 실행 중에는 PICK 사이사이에도 다른 명령을 막는다
-        can_cmd = self.robot_connected() and self.robot_ready and not self.busy and self.seq is None
+        can_cmd = (
+            self.robot_connected()
+            and self.robot_ready
+            and not self.busy
+            and self.seq is None
+            and self.exec_wait is None
+        )
         for b in (self.btn_home, self.btn_task1, self.btn_task2):
             b.setEnabled(can_cmd)
         self.btn_pick.setEnabled(can_cmd and self.selected is not None)
@@ -743,7 +811,7 @@ class MainWindow(QWidget):
         )
         self.btn_text_cmd.setEnabled(stt_free)
         self.text_cmd.setEnabled(stt_free)
-        self.btn_confirm.setEnabled(self.plan is not None and can_cmd)
+        self.btn_confirm.setEnabled(self.plan is not None and can_cmd and self.exec_wait is None)
         self.btn_cancel.setEnabled(
             self.plan is not None
             or self.pending_intent is not None
@@ -764,6 +832,8 @@ class MainWindow(QWidget):
             w.mapper_ready.connect(self.on_mapper)
             w.failed.connect(lambda m: self.log(f"[카메라 오류] {m}"))
             w.finished.connect(self.on_camera_finished)
+            w.hands_status.connect(self.on_hands_status)
+            w.want_hands = self.point_on
             self.cam_worker = w
             w.start()
             self.cam_btn.setText("카메라 정지")
@@ -778,6 +848,10 @@ class MainWindow(QWidget):
             self.cam_worker.deleteLater()
         self.cam_worker = None
         self.live_sticks = []
+        self.hand = None
+        self.pointer.reset()
+        if self.exec_wait is not None:  # 손이 빠졌는지 볼 수 없으니 출발하지 않는다
+            self._abort_exec_wait("카메라가 꺼져 손이 빠졌는지 확인할 수 없음")
         self.view.clear()
         self.view.setText("카메라 정지")
         self.cam_btn.setText("카메라 시작")
@@ -799,13 +873,20 @@ class MainWindow(QWidget):
             self.calib_label.setStyleSheet("color:#16a34a; font-weight:bold;")
         self.log(f"[좌표 변환] {'없음' if mapper is None else mapper.source}")
 
-    def on_frame(self, frame, sticks, mask, ts, fps):
+    def on_frame(self, frame, sticks, mask, hand, ts, fps):
         self.live_sticks, self.live_ts = sticks, ts
         self._last_frame = frame
+        if self.point_on and hand is not None:
+            self.on_hand(hand, ts)
 
         # 예약된 자동 스냅샷: AT_HOME을 받고 SNAP_SETTLE_S가 지난 뒤 들어온 프레임으로 찍는다
+        hand_blocks = self.point_on and self.hand_present  # 손이 막대를 가린 프레임은 쓰지 않음
         if self.pending_snap:
-            if self.at_home_ts >= self.pending_since and ts >= self.at_home_ts + SNAP_SETTLE_S:
+            if (
+                self.at_home_ts >= self.pending_since
+                and ts >= self.at_home_ts + SNAP_SETTLE_S
+                and not hand_blocks
+            ):
                 self.pending_snap = False
                 self.take_snapshot(auto=True)
             elif time.time() - self.pending_since > SNAP_PENDING_TIMEOUT_S:
@@ -838,9 +919,19 @@ class MainWindow(QWidget):
                 (steps[k].stick, f"{k + 1}: -> P{steps[k].slot}")
                 for k in range(self.seq["i"], len(steps))
             ]
+        if self.point_on and self.hand is not None:
+            # 가리키기 판정은 손 없는 스냅샷 기준 → 화면도 스냅샷 막대를 그린다
+            # (지금 프레임은 손이 막대를 가려 검출이 흔들린다)
+            shown = self.snap_sticks if self.snapshot_valid() else sticks
+            info.append(f"hand: {self.hand.label or '-'}")
+        else:
+            shown = sticks
         img = draw_detections(
-            base, sticks, self.mapper, target=self.selected, info_lines=info, targets=targets
+            base, shown, self.mapper, target=self.selected, info_lines=info, targets=targets
         )
+        if self.point_on and self.hand is not None:
+            conns = self.cam_worker.hand_connections if self.cam_worker else []
+            pointing.draw_pointing(img, self.hand, self.pointer, ts, conns)
         self._show_image(img)
         self.fps_label.setText(f"FPS {fps:.1f}")
 
@@ -1000,6 +1091,10 @@ class MainWindow(QWidget):
         if not (self.robot_connected() and self.robot_ready):
             self.log("로봇이 연결되지 않았거나 READY 전")
             return False
+        if self._hand_in_workspace():
+            self.log(f"[가리키기] 작업 영역에 손이 보여 {line} 을(를) 보내지 않음")
+            self.speak("작업 영역에 손이 있어서 움직이지 않았습니다.")
+            return False
         task_no, timeout_ms = COMMANDS[kind]
         self.busy = True
         self.robot_at_home = False
@@ -1095,6 +1190,14 @@ class MainWindow(QWidget):
         """텍스트 입력과 STT 결과가 모두 여기로 들어온다."""
         self.lbl_heard.setText(f"인식 ({source}): {text}")
         self.log(f"[{source}] {text}")
+
+        # 0) 승인 후 손이 빠지길 기다리는 중: 취소만 받는다 (새 계획으로 바꿔치기 방지)
+        if self.exec_wait is not None:
+            if is_cancel(text):
+                self.cancel_plan()
+            else:
+                self.speak("손이 빠지길 기다리는 중입니다. 취소만 할 수 있습니다.")
+            return
 
         # 1) 승인 대기 중: 승인어/취소어 먼저 확인 (그 외 문장은 새 명령으로 처리)
         if self.plan is not None:
@@ -1196,6 +1299,7 @@ class MainWindow(QWidget):
             return
         if self.busy or self.seq is not None or not (self.robot_connected() and self.robot_ready):
             self.log("로봇이 연결되지 않았거나 작업 중이라 실행할 수 없음")
+            self.speak("로봇이 연결되지 않았거나 작업 중이라 실행할 수 없습니다.")
             return
         if not self.snapshot_valid() or self.snap_ts != getattr(self, "plan_snap_ts", None):
             self.plan = None
@@ -1211,7 +1315,13 @@ class MainWindow(QWidget):
             )
             self.speak("캘리브레이션을 먼저 해야 합니다.")
             return
+        if self.exec_wait is not None:
+            return  # 이미 손이 빠지길 기다리는 중
+        if self._hand_in_workspace():
+            self._start_exec_wait("plan")
+            return
         self.plan = None
+        self.pointer.lock(time.time())
         self.seq = {
             "plan": plan,
             "i": 0,
@@ -1249,12 +1359,20 @@ class MainWindow(QWidget):
         if seq is None or self.busy or not seq["last_ok"]:
             return
         last = seq["i"] >= len(seq["plan"].steps) - 1
+        if last:  # 마지막 PICK 성공 → 다음 막대를 찾을 필요 없음 (막대가 안 보여도 끝냄)
+            self._end_seq(True)
+            return
         if self.cam_worker is None:  # 카메라가 꺼지면 다음 막대를 찾을 수 없음
-            self._end_seq(last, "" if last else "카메라가 꺼져 다음 막대를 찾을 수 없음")
+            self._end_seq(False, "카메라가 꺼져 다음 막대를 찾을 수 없음")
             return
         if self.snap_ts <= seq["sent_t0"] or not self.snapshot_valid():
             return  # 아직 새 스냅샷 전 → 스냅샷이 찍히면 다시 호출됨
-        if seq["abort"] and not last:
+        if self.exec_wait is not None:
+            return
+        if self._hand_in_workspace() and not seq["abort"]:
+            self._start_exec_wait("seq")  # 손이 빠지면 새 스냅샷을 찍고 다시 여기로
+            return
+        if seq["abort"]:
             self._end_seq(False, "사용자가 취소 (진행 중이던 PICK까지만 실행)")
             return
         seq["i"] += 1
@@ -1317,6 +1435,13 @@ class MainWindow(QWidget):
         return f"{target}를 {plan.steps[0].slot}번 칸에 놓을까요? 실행이라고 말씀해 주세요."
 
     def cancel_plan(self):
+        self.pointer.lock(time.time())
+        if self.exec_wait == "seq":
+            self.exec_wait = None
+            self._end_seq(False, "사용자가 취소 (손이 빠지길 기다리던 중)")
+            self.update_buttons()
+            return
+        self.exec_wait = None
         if self.plan is not None:
             self.plan = None
             self.lbl_plan.setText("계획: 취소됨")
@@ -1333,6 +1458,286 @@ class MainWindow(QWidget):
             self.log("연속 실행 취소 요청")
             self.speak("지금 옮기는 막대까지만 하고 멈추겠습니다.")
         self.update_buttons()
+
+    # =====================================================================
+    # 손가락으로 가리켜 집기 (7단계, pointing.py)
+    # =====================================================================
+    def on_point_toggled(self, on):
+        if on and not config.HAND_MODEL_FILE.is_file():
+            self.log(
+                f"손 모델 없음: {config.HAND_MODEL_FILE}"
+                " → 저장소 맨 위 폴더에서 python tools/download_hand_model.py"
+            )
+            self._set_point_chk(False)
+            self.point_status.setText("가리키기: 손 모델 파일 없음")
+            return
+        self.point_on = on
+        self.pointer.reset()
+        self.hand = None
+        self.hand_present = False
+        if self.cam_worker is not None:
+            self.cam_worker.want_hands = on
+        if on:
+            self.point_status.setText(
+                "가리키기: 손 인식 켜는 중..."
+                if self.cam_worker is not None
+                else "가리키기: 카메라를 켜면 시작"
+            )
+            self.log("[가리키기] 켬 (손 인식은 카메라 스레드에서 실행)")
+        else:
+            if self.exec_wait is not None:
+                self._abort_exec_wait("가리키기 모드를 꺼서 취소")
+            self.point_status.setText("가리키기: 꺼짐")
+            self.log("[가리키기] 끔")
+        self.update_buttons()
+
+    def _set_point_chk(self, on):
+        self.point_chk.blockSignals(True)
+        self.point_chk.setChecked(on)
+        self.point_chk.blockSignals(False)
+        self.point_on = on
+
+    def on_hands_status(self, msg, ok):
+        self.log(f"[가리키기] {msg}")
+        if ok:
+            self.speak(
+                f"가리키기 모드입니다. 집을 막대를 {config.POINT_DWELL_S:.0f}초 동안 가리켜 주세요."
+            )
+        else:
+            self._set_point_chk(False)
+            self.hand = None
+            self.point_status.setText("가리키기: 손 인식 실패 (작업 로그 확인)")
+
+    def _hand_in_workspace(self):
+        """가리키기 모드에서 손이 보이거나, 사라진 지 POINT_CLEAR_S가 안 지났으면 True."""
+        return self.point_on and self.cam_worker is not None and self.hand_present
+
+    def on_hand(self, hf, ts):
+        self.hand = hf
+        if hf.label is not None:
+            if not self.hand_present:  # 손이 새로 들어옴
+                self.hand_present = True
+                self.busy_hand_warned = False
+                self.point_block_said = False
+            self.hand_last_seen = ts
+        elif self.hand_present and ts - self.hand_last_seen >= config.POINT_CLEAR_S:
+            self.hand_present = False
+            self.hand_dirty_ts = self.hand_last_seen  # 이 전에 찍은 스냅샷은 손이 건드렸을 수 있음
+            self.point_block_since = None
+
+        # 로봇이 움직이는 중에 손이 들어오면 경고만 한다 (GUI가 로봇을 세울 수는 없음)
+        if hf.label is not None and self.busy and not self.busy_hand_warned:
+            self.busy_hand_warned = True
+            self.log("[경고] 로봇 동작 중 작업 영역에 손이 보임 → 위험하면 비상정지 버튼")
+            self.speak("로봇이 움직이는 중입니다. 손을 빼 주세요.")
+
+        reason = self._point_block_reason()
+        ev = self.pointer.update(hf.label, hf.tip, self.snap_sticks, ts, allowed=reason is None)
+        if ev:
+            self._on_point_event(ev, ts)
+        self._maybe_refresh_snapshot(ts)
+        self._point_block_feedback(hf, reason, ts)
+        self._update_point_status(reason, ts)
+
+    def _point_block_reason(self):
+        """새 선택을 받을 수 없는 이유 (화면용, 음성용). 받을 수 있으면 None."""
+        if self.busy or self.seq is not None:
+            return ("로봇 작업 중", "로봇이 작업 중입니다.")
+        if self.plan is not None or self.exec_wait is not None:
+            return ("다른 계획 승인 대기 중", "먼저 지금 계획을 승인하거나 취소해 주세요.")
+        if self.pending_intent is not None or self.pending_snap:
+            return ("스냅샷 대기 중", "막대 위치를 확인하는 중입니다.")
+        if self.robot_connected() and not self.robot_at_home:
+            return ("로봇이 홈이 아님 (HOME 먼저)", "로봇을 먼저 홈으로 보내 주세요.")
+        if self.snap_ts <= max(self.hand_dirty_ts, self.scene_changed_ts):
+            return (
+                "손 없는 스냅샷 없음 (손을 1.5초 치우면 자동 촬영)",
+                "막대 위치를 다시 확인해야 합니다. 손을 잠시 치워 주세요.",
+            )
+        if not self.snap_sticks:
+            return ("스냅샷에 막대가 없음", "막대가 보이지 않습니다.")
+        return None
+
+    def _maybe_refresh_snapshot(self, ts):
+        """손이 빠져나간 뒤 막대가 그대로라는 보장이 없으므로 손 없는 스냅샷을 다시 찍는다."""
+        if (
+            self.hand_present
+            or self.busy
+            or self.seq is not None
+            or self.plan is not None
+            or self.pending_intent is not None
+            or self.pending_snap
+            or self.exec_wait is not None
+        ):
+            return
+        if self.robot_connected() and not self.robot_at_home:
+            return  # 팔이 시야를 가릴 수 있음 → HOME 후 스냅샷을 써야 함
+        if self.snap_ts > max(self.hand_dirty_ts, self.scene_changed_ts):
+            return
+        if ts - self.last_point_refresh < 2.0:
+            return
+        self.last_point_refresh = ts
+        self.take_snapshot(auto=True)
+
+    def _point_block_feedback(self, hf, reason, ts):
+        """막혀 있는데 계속 가리키면 1.5초 뒤 이유를 한 번 말해 준다."""
+        if reason is None or hf.label != pointing.POINT or self.pointer.state != pointing.IDLE:
+            self.point_block_since = None
+            return
+        if self.point_block_since is None:
+            self.point_block_since = ts
+        elif ts - self.point_block_since >= 1.5 and not self.point_block_said:
+            self.point_block_said = True
+            self.log(f"[가리키기] 선택 불가: {reason[0]}")
+            self.speak(reason[1])
+
+    def _update_point_status(self, reason, ts):
+        p = self.pointer
+        if p.state == pointing.DWELL:
+            text = (
+                f"가리키기: #{p.candidate.idx} {p.progress(ts) * p.dwell_s:.1f}/{p.dwell_s:.0f}초"
+            )
+        elif p.state == pointing.CONFIRM:
+            text = "가리키기: 선택됨 → 브이 1초 = 승인 / 손바닥 1초 = 취소"
+        elif p.state == pointing.WAIT:
+            text = "가리키기: 손을 화면 밖으로 치우면 출발"
+        elif p.state == pointing.LOCKED:
+            text = "가리키기: 손을 내리면 다시 선택 가능"
+        elif reason is not None:
+            text = f"가리키기: 대기 - {reason[0]}"
+        else:
+            text = f"가리키기: 막대를 {p.dwell_s:.0f}초 가리키세요"
+        if self.point_status.text() != text:
+            self.point_status.setText(text)
+
+    def _on_point_event(self, ev, ts):
+        kind, val = ev
+        if kind == "selected":
+            self._point_selected(val, ts)
+        elif kind == "confirmed":
+            self.log("[가리키기] 브이 → 승인")
+            if self.plan is None:
+                self.pointer.lock(ts)
+                return
+            self.execute_plan()  # 손이 보이므로 보통 '손 빠짐 대기'로 들어간다
+            if self.exec_wait is None and self.seq is None:  # 실행 조건이 안 맞아 못 감
+                if self.plan is not None:
+                    self.pointer.reopen(ts)
+                else:
+                    self.pointer.lock(ts)
+        elif kind == "cancelled":
+            self.log("[가리키기] 손바닥 → 취소")
+            self.cancel_plan()
+        elif kind == "timeout":
+            if val == pointing.WAIT:
+                self._abort_exec_wait("손이 화면에서 빠지지 않아 시간 초과")
+            elif self.plan is not None:
+                self.plan = None
+                self.lbl_plan.setText("계획: 시간 초과로 취소")
+                self.log("[가리키기] 승인 시간 초과 → 취소")
+                self.speak("시간이 지나 취소했습니다.")
+                self.set_task_state(STATE_IDLE)
+        elif kind == "clear":
+            self._after_hand_clear()
+        elif kind == "ambiguous":
+            self.log("[가리키기] 두 막대 사이를 가리킴 → 선택 안 함")
+            self.speak("두 막대 사이를 가리키고 있습니다. 한 막대 위를 가리켜 주세요.")
+        self.update_buttons()
+
+    def _point_selected(self, s, ts):
+        slot = self.dest_combo.currentData()
+        fail = None
+        if not s.has_robot_coords or self.mapper is None:
+            fail = (
+                "좌표 변환이 없어 위치를 계산할 수 없음",
+                "캘리브레이션이 없어 집을 수 없습니다.",
+            )
+        elif not s.in_pick_zone:
+            fail = (f"막대 #{s.idx}가 집기 영역 밖", "그 막대는 집기 영역 밖에 있습니다.")
+        if fail:
+            self.pointer.lock(ts)
+            self.log(f"[가리키기] 막대 #{s.idx} 선택 불가: {fail[0]}")
+            self.speak(fail[1])
+            return
+        step = Step(s, slot)
+        self.plan = Plan("PICK", [step], summary=f"가리킨 막대 {step.label()}")
+        self.plan_snap_ts = self.snap_ts
+        row = next((i for i, x in enumerate(self.snap_sticks) if x is s), None)
+        if row is not None:
+            self.det_table.selectRow(row)
+        self.lbl_heard.setText("인식 (가리키기): 검지로 가리킴")
+        self.lbl_intent.setText(f"해석: 막대 #{s.idx} → P{slot} (놓을 칸은 수동 조작의 칸)")
+        self.lbl_plan.setText(
+            f"계획: {self.plan.summary}\n→ 브이 1초 = 승인 / 손바닥 1초 = 취소 (말·버튼도 가능)"
+        )
+        self.log(f"[가리키기] 선택: {self.plan.summary}")
+        self.speak(
+            f"{s.idx}번 막대를 {slot}번 칸에 놓을까요?"
+            " 브이를 하면 실행하고, 손바닥을 펴면 취소합니다."
+        )
+        self.set_task_state(STATE_CONFIRM)
+
+    def _start_exec_wait(self, kind):
+        self.exec_wait = kind
+        self.pointer.enter_wait(time.time())
+        self.log(f"[가리키기] 손이 화면에서 {config.POINT_CLEAR_S:.1f}초 빠지면 출발 ({kind})")
+        self.speak("손을 치워 주세요. 손이 빠지면 출발합니다.")
+        if kind == "plan":
+            self.lbl_plan.setText("계획: 승인됨 → 손을 화면 밖으로 치우면 출발 (손바닥 = 취소)")
+            self.set_task_state(STATE_CONFIRM)
+        else:
+            self.lbl_plan.setText("실행 중: 다음 막대 전에 손이 빠지길 기다림 (손바닥 = 취소)")
+        self.update_buttons()
+
+    def _abort_exec_wait(self, reason):
+        kind, self.exec_wait = self.exec_wait, None
+        self.pointer.lock(time.time())
+        if kind == "seq":
+            self._end_seq(False, reason)
+        elif kind == "plan":
+            self.plan = None
+            self.lbl_plan.setText(f"계획: 취소 - {reason}")
+            self.log(f"[가리키기] 실행 취소: {reason}")
+            self.speak(f"취소했습니다. {reason}")
+            self.set_task_state(STATE_IDLE)
+        self.update_buttons()
+
+    def _after_hand_clear(self):
+        """손이 빠졌다 → 새 스냅샷에서 막대가 그대로인지 확인하고 출발."""
+        kind, self.exec_wait = self.exec_wait, None
+        if kind is None:
+            return
+        if self.cam_worker is None or not self.live_ts:
+            self.exec_wait = kind
+            self._abort_exec_wait("카메라 영상이 없음")
+            return
+        self.log("[가리키기] 손이 빠짐 → 새 스냅샷으로 막대 위치 재확인")
+        if kind == "seq":
+            self.take_snapshot(auto=True)  # → _try_continue_seq 가 다음 막대를 다시 찾는다
+            return
+        plan = self.plan
+        if plan is None:
+            return
+        self.take_snapshot(auto=True)
+        moved = []
+        for st in plan.steps:
+            new = rematch(st.stick, self.snap_sticks)
+            if new is None:
+                moved.append(st.stick.idx)
+            else:
+                st.stick = new
+        if moved:
+            self.plan = None
+            self.lbl_plan.setText(f"계획: 막대 #{moved} 위치가 바뀌어 취소 → 다시 가리켜 주세요")
+            self.log(f"[가리키기] 손이 지나간 뒤 막대 {moved}를 찾지 못함 → 취소")
+            self.speak("막대가 움직인 것 같습니다. 다시 가리켜 주세요.")
+            self.set_task_state(STATE_IDLE)
+            self.update_buttons()
+            return
+        self.plan_snap_ts = self.snap_ts
+        self.execute_plan()
+        if self.seq is None and self.plan is not None:  # 실행 조건이 안 맞음 → 승인 대기로
+            self.set_task_state(STATE_CONFIRM)
 
     # =====================================================================
     # 음성 인식 (6단계)
