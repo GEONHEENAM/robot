@@ -105,6 +105,10 @@ python calibrate.py --verify --camera 1
 
 ## 4단계: 실제 연동
 
+tts.py 확인
+pip install pywin32
+이후 python tts.py
+
 1. `python final_gui.py` → 카메라 번호를 웹캠으로 → 카메라 시작
    - 좌표 변환 표시가 **"캘리브레이션 적용"**인지 확인 (아니면 카메라 정지 → 시작)
 2. 로봇 IP(config.ROBOT_IP) 연결 → READY
