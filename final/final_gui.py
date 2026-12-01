@@ -9,6 +9,7 @@
   - 음성/텍스트 명령 (5~6단계): 문장 → 의도(intent.py) → 실행 계획(planner.py) → 승인 → 실행
     Space를 누르고 있는 동안 녹음 → 떼면 Vosk 인식(stt.py). 텍스트 입력란도 같은 경로.
     정렬은 PICK을 여러 번 보내며, 매번 새 스냅샷에서 다음 막대를 다시 찾는다.
+  - 음성 응답 (tts.py): 계획을 말로 되묻고 결과를 알려준다. [음성 응답] 체크박스로 끄기.
 
 로봇 없이 테스트
   1) python fake_robot.py
@@ -40,6 +41,7 @@ import time
 import config
 import cv2
 import stt
+import tts
 from intent import is_cancel, is_confirm, parse
 from planner import make_plan, rematch
 from PyQt6.QtCore import QEvent, Qt, QThread, QTimer, pyqtSignal
@@ -277,6 +279,7 @@ class MainWindow(QWidget):
         self.recorder = None
         self.stt_worker = None
         self.stt_loader = None
+        self.tts = tts.Speaker()  # 음성 응답 (말하는 동안에도 GUI는 멈추지 않음)
 
         # --- 위치 표시 (퀴즈3과 동일) ---
         self.base_xyz = self.base_joint = None
@@ -298,6 +301,7 @@ class MainWindow(QWidget):
             " → 막대 선택 → 놓을 칸 선택 → 집기"
         )
         self.log("음성/텍스트 명령: Space를 누른 채 말하기 또는 입력란에 문장 → [승인]")
+        self.log(f"[TTS] {self.tts.message or self.tts.backend}")
 
         QApplication.instance().installEventFilter(self)  # Space 누르고 말하기
         self.start_stt_loading()
@@ -417,6 +421,14 @@ class MainWindow(QWidget):
         vg.addWidget(self.lbl_plan, 4, 0, 1, 4)
         vg.addWidget(self.btn_confirm, 5, 0, 1, 2)
         vg.addWidget(self.btn_cancel, 5, 2, 1, 2)
+        self.tts_chk = QCheckBox("음성 응답")
+        self.tts_chk.setChecked(self.tts.enabled and self.tts.available)
+        self.tts_chk.setEnabled(self.tts.available)
+        self.tts_chk.setToolTip(self.tts.message)
+        tts_text = f"TTS: {self.tts.voice_name}" if self.tts.available else "TTS 없음"
+        self.tts_status = QLabel(tts_text)
+        vg.addWidget(self.tts_chk, 6, 0, 1, 2)
+        vg.addWidget(self.tts_status, 6, 2, 1, 2)
 
         # ---------------- 오른쪽 4: 검출 목록 ----------------
         det_box = QGroupBox("검출 목록 (스냅샷 기준)")
@@ -677,6 +689,7 @@ class MainWindow(QWidget):
         self.btn_text_cmd.clicked.connect(self.on_text_command)
         self.btn_confirm.clicked.connect(self.execute_plan)
         self.btn_cancel.clicked.connect(self.cancel_plan)
+        self.tts_chk.toggled.connect(self.tts.set_enabled)
 
         self.btn_hist_save.clicked.connect(self.save_history)
         self.btn_hist_clear.clicked.connect(lambda: self.hist_table.setRowCount(0))
@@ -1097,15 +1110,18 @@ class MainWindow(QWidget):
                 self.cancel_plan()
             else:
                 self.log("연속 실행 중이라 새 명령은 받지 않음 (취소만 가능)")
+                self.speak("작업 중입니다. 취소만 할 수 있습니다.")
             return
         if self.busy:
             self.log("로봇 작업 중이라 명령을 받지 않음")
+            self.speak("로봇이 움직이는 중입니다. 끝난 뒤에 말씀해 주세요.")
             return
         if is_cancel(text):
             self.cancel_plan()
             return
         if is_confirm(text):
             self.lbl_intent.setText("해석: 승인할 계획이 없음")
+            self.speak("승인할 계획이 없습니다.")
             return
 
         # 3) 새 명령 해석
@@ -1115,6 +1131,7 @@ class MainWindow(QWidget):
             self.lbl_intent.setText(f"해석 실패: {res.error}")
             self.lbl_plan.setText("계획: -")
             self.log(f"해석 실패: {res.error}")
+            self.speak("이해하지 못했습니다. 다시 말씀해 주세요.")
             self.set_task_state(STATE_IDLE)
             self.update_buttons()
             return
@@ -1124,6 +1141,7 @@ class MainWindow(QWidget):
 
         if intent.action == "HOME":  # 홈 이동은 위험이 적어 승인 없이 바로 실행
             self.lbl_plan.setText("계획: 홈으로 이동 (바로 실행)")
+            self.speak("홈으로 이동합니다.")
             self.send_command("HOME", "HOME", target=f"{source} 명령")
             return
 
@@ -1138,6 +1156,7 @@ class MainWindow(QWidget):
         elif self.robot_connected() and self.robot_ready and self.cam_worker is not None:
             self.pending_intent = intent
             self.lbl_plan.setText("계획: 로봇을 홈으로 보내고 새 스냅샷을 찍는 중...")
+            self.speak("막대 위치를 확인하겠습니다.")
             self.on_home_snapshot()
             if not self.busy:  # HOME 전송 실패
                 self.pending_intent = None
@@ -1147,6 +1166,7 @@ class MainWindow(QWidget):
             self.plan_and_confirm(intent)
         else:
             self.lbl_plan.setText("계획 불가: 카메라가 꺼져 있음")
+            self.speak("카메라가 꺼져 있습니다.")
         self.update_buttons()
 
     def plan_and_confirm(self, intent):
@@ -1155,6 +1175,7 @@ class MainWindow(QWidget):
             self.plan = None
             self.lbl_plan.setText(f"계획 불가: {res.error}")
             self.log(f"계획 불가: {res.error}")
+            self.speak(f"실행할 수 없습니다. {res.error}")
             self.set_task_state(STATE_IDLE)
             self.update_buttons()
             return
@@ -1165,6 +1186,7 @@ class MainWindow(QWidget):
             f"계획: {res.plan.summary}{notes}\n→ [승인] 또는 '실행'이라고 말하기 / 취소"
         )
         self.log(f"계획: {res.plan.summary}{notes}")
+        self.speak(self._plan_speech(intent, res.plan))
         self.set_task_state(STATE_CONFIRM)
         self.update_buttons()
 
@@ -1178,6 +1200,7 @@ class MainWindow(QWidget):
         if not self.snapshot_valid() or self.snap_ts != getattr(self, "plan_snap_ts", None):
             self.plan = None
             self.lbl_plan.setText("계획: 그 사이 장면이 바뀌어 취소됨 → 명령을 다시 말해 주세요")
+            self.speak("그 사이 막대 위치가 바뀌었습니다. 명령을 다시 말씀해 주세요.")
             self.set_task_state(STATE_IDLE)
             self.update_buttons()
             return
@@ -1186,6 +1209,7 @@ class MainWindow(QWidget):
                 "임시 변환 상태에서는 실제 로봇으로 PICK을 보낼 수 없음"
                 " (3단계 캘리브레이션 후 사용)"
             )
+            self.speak("캘리브레이션을 먼저 해야 합니다.")
             return
         self.plan = None
         self.seq = {
@@ -1197,6 +1221,8 @@ class MainWindow(QWidget):
             "t_start": time.time(),
         }
         self.log(f"계획 실행: {plan.summary}")
+        if len(plan.steps) == 1:
+            self.speak("실행합니다.")
         self._seq_send_current()
 
     def _seq_send_current(self):
@@ -1208,6 +1234,8 @@ class MainWindow(QWidget):
         target = f"[{plan.action} {seq['i'] + 1}/{len(plan.steps)}] 막대 #{s.idx} → P{step.slot}"
         seq["last_ok"] = False
         self.lbl_plan.setText(f"실행 중: {target}")
+        if len(plan.steps) > 1:
+            self.speak(f"{len(plan.steps)}개 중 {seq['i'] + 1}번째 막대를 옮깁니다.")
         if self.send_command("PICK", line, target=target):
             seq["sent_t0"] = self.current["t0"]
             self.pending_snap = True  # 다음 막대를 찾기 위해 항상 자동 스냅샷
@@ -1263,18 +1291,37 @@ class MainWindow(QWidget):
         if ok:
             self.lbl_plan.setText(f"계획: 완료 ({len(plan.steps)}개, {elapsed:.0f}s)")
             self.log(f"계획 완료: {plan.summary} ({elapsed:.1f}s)")
+            self.speak("완료했습니다.")
             self.set_task_state(STATE_DONE)
         else:
             self.lbl_plan.setText(f"계획: 중단 - {reason}")
             self.log(f"계획 중단: {reason}")
+            if "no contact" in reason:
+                self.speak("막대에 닿지 않아서 중단했습니다.")
+            else:
+                self.speak(f"중단했습니다. {reason}")
             self.set_task_state(STATE_ERROR)
         self.update_buttons()
+
+    def speak(self, text):
+        """음성 응답 (체크박스가 꺼져 있으면 콘솔 출력만)."""
+        self.tts.say(text)
+
+    @staticmethod
+    def _plan_speech(intent, plan):
+        """승인 전에 되물을 문장."""
+        if plan.action == "SORT":
+            word = "긴 것부터" if intent.order == "desc" else "짧은 것부터"
+            return f"막대 {len(plan.steps)}개를 {word} 정렬할까요? 실행이라고 말씀해 주세요."
+        target = intent.describe().split(" → ")[0]
+        return f"{target}를 {plan.steps[0].slot}번 칸에 놓을까요? 실행이라고 말씀해 주세요."
 
     def cancel_plan(self):
         if self.plan is not None:
             self.plan = None
             self.lbl_plan.setText("계획: 취소됨")
             self.log("계획 취소")
+            self.speak("취소했습니다.")
             self.set_task_state(STATE_IDLE)
         elif self.pending_intent is not None:
             self.pending_intent = None
@@ -1284,6 +1331,7 @@ class MainWindow(QWidget):
             self.seq["abort"] = True
             self.lbl_plan.setText("계획: 진행 중인 PICK이 끝나면 멈춤 (즉시 정지는 비상정지 버튼)")
             self.log("연속 실행 취소 요청")
+            self.speak("지금 옮기는 막대까지만 하고 멈추겠습니다.")
         self.update_buttons()
 
     # =====================================================================
@@ -1316,6 +1364,7 @@ class MainWindow(QWidget):
         if (self.busy or self.seq is not None) and self.plan is None:
             self.log("로봇 작업 중에는 음성 명령을 받지 않음")
             return
+        self.tts.stop()  # 스피커 소리가 마이크에 들어가지 않게 먼저 끊는다
         try:
             self.recorder = stt.Recorder()
             self.recorder.start()
@@ -1359,6 +1408,7 @@ class MainWindow(QWidget):
         if not text:
             self.lbl_heard.setText("인식: (알아듣지 못함) → 다시 말해 주세요")
             self.log("[STT] 인식 결과 없음")
+            self.speak("잘 못 들었습니다. 다시 말씀해 주세요.")
             self.update_buttons()
             return
         self.log(f"[STT] '{text}' ({res.get('mode')}, 인식 {res.get('seconds', 0):.2f}s)")
@@ -1580,6 +1630,7 @@ class MainWindow(QWidget):
 
     def closeEvent(self, e):
         QApplication.instance().removeEventFilter(self)
+        self.tts.stop()
         if self.recorder is not None and self.recorder.recording:
             self.recorder.stop()
         for w in (self.stt_worker, self.stt_loader):

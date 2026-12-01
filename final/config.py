@@ -79,3 +79,10 @@ STT_DEVICE = None  # 마이크 장치 번호 (None = 윈도우 기본 마이크)
 STT_MODE = "grammar_then_free"  # "grammar_then_free" | "free" | "grammar"
 STT_MAX_SECONDS = 8.0  # 누르고 있어도 이 시간이 지나면 녹음 종료
 STT_MIN_SECONDS = 0.4  # 이보다 짧은 녹음은 무시 (버튼 실수)
+
+# ============================================================
+# 음성 응답 (TTS, tts.py)
+# ============================================================
+TTS_ENABLED = True  # GUI 시작 시 음성 응답 켜기 (GUI 체크박스로도 끄고 켤 수 있음)
+TTS_RATE = 0  # 말하기 속도 -10(느림) ~ 10(빠름)
+TTS_VOLUME = 100  # 0 ~ 100
