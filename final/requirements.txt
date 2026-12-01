@@ -4,3 +4,5 @@
 # 최종 프로젝트 6단계 (음성 인식)
 vosk
 sounddevice
+# 음성 응답 (tts.py) - 없으면 PowerShell로 대신 말함
+pywin32; sys_platform == "win32"
