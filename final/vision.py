@@ -2,6 +2,10 @@
 막대 검출 모듈 (1단계)
 
   StickDetector   : 프레임 → 막대 목록 (픽셀 기준 + 좌표 변환이 있으면 로봇 좌표)
+                    검출 방식 2가지 (VisionParams.mode)
+                    - "hsv": 색 범위. 바닥과 막대 색이 확실히 다를 때 (예: 검정 시트 위 흰 막대)
+                    - "bg" : 배경 차이 + 윤곽선. 빈 바닥 사진과 비교해서 달라진 곳 중
+                             테두리가 또렷하고 길쭉한 것만 막대로 본다 (금속 바닥 위 흰/회색 막대)
   PixelToRobot    : 픽셀 ↔ 로봇 XY 변환 (테이블 평면 호모그래피)
                     H.npy가 없으면 GUI 테스트용 임시 변환을 만든다 (config.ALLOW_DUMMY_HOMOGRAPHY)
   Undistorter     : (선택) 렌즈 왜곡 보정. calib/camera.npz가 있을 때만 동작
@@ -12,7 +16,9 @@
   python vision.py                  # config.CAMERA_INDEX 카메라
   python vision.py --camera 1       # 다른 카메라 번호
   python vision.py --image a.png    # 저장된 사진으로 테스트
+  python vision.py --image a.png --bg empty.png   # 배경 차이 모드를 사진 2장으로 테스트
   키: q/ESC 종료 | m 원본/마스크 전환 | s 현재 프레임 저장 | p 파라미터 저장 | d 검출 목록 출력
+      b 빈 바닥 찍기 (배경 차이 모드. 막대를 모두 치우고, 로봇은 HOME, 손은 화면 밖)
 
 ※ cv2.putText는 한글을 못 그리므로 화면 글자는 영어로 표시한다.
 """
@@ -58,6 +64,11 @@ class VisionParams:
     min_aspect: float = 2.5  # 긴 변 / 짧은 변 하한 (길쭉한 것만 막대로 인정)
     blur: int = 5  # 가우시안 블러 커널 (1 이하면 끔, 짝수면 +1)
     invert: bool = False  # 마스크 반전 (예: 밝은 배경 위 어두운 막대를 V 범위로 잡을 때)
+    # --- 배경 차이 모드 ---
+    mode: str = "bg"  # "hsv" | "bg"
+    bg_thresh: int = 18  # 밝기(Lab L, 0~255) 차이가 이보다 크면 "달라진 곳"
+    color_thresh: int = 20  # 색(Lab a·b) 차이 임계 (색 있는 물체용)
+    edge_ratio: float = 0.25  # 덩어리 테두리 중 '새로 생긴 윤곽선' 비율 하한. 0이면 검사 안 함
 
     @classmethod
     def load(cls, path=config.VISION_PARAMS_FILE):
@@ -203,19 +214,141 @@ def _long_axis_ends(box):
     return (box[0] + box[1]) / 2, (box[2] + box[3]) / 2
 
 
+def average_frames(frames):
+    """여러 프레임 평균 (빈 바닥 사진의 잡음을 줄인다)."""
+    acc = np.zeros(frames[0].shape, np.float32)
+    for f in frames:
+        acc += f
+    return np.clip(acc / len(frames), 0, 255).astype(np.uint8)
+
+
 class StickDetector:
-    def __init__(self, params=None):
+    def __init__(self, params=None, background=None, load_background=True):
         self.params = params or VisionParams.load()
         self._kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        self._kernel3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        self.background = None
+        self._bg_cache = None  # (blur 크기, Lab, 윤곽선) - 빈 바닥 쪽 계산은 한 번만
+        self.note = ""  # 화면에 띄울 경고 (빈 바닥 없음, 노출 변화 등)
+        if background is not None:
+            self.set_background(background)
+        elif load_background and Path(config.BACKGROUND_FILE).is_file():
+            img = cv2.imread(str(config.BACKGROUND_FILE))
+            if img is not None:
+                self.set_background(img)
 
-    def make_mask(self, frame):
-        p = self.params
-        img = frame
-        k = int(p.blur)
+    # ---------------- 빈 바닥 (배경 차이 모드) ----------------
+    def set_background(self, img, save_path=None):
+        self.background = img.copy()
+        self._bg_cache = None
+        if save_path is not None:
+            save_path = Path(save_path)
+            save_path.parent.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(save_path), img)
+
+    def _blur(self, img):
+        k = int(self.params.blur)
         if k >= 2:
             k = k if k % 2 == 1 else k + 1
             img = cv2.GaussianBlur(img, (k, k), 0)
-        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        return img
+
+    def _prep(self, img):
+        """블러 → (Lab float, 윤곽선)."""
+        img = self._blur(img)
+        lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        edges = cv2.Canny(gray, 20, 60)
+        return lab, edges
+
+    def _bg_masks(self, frame):
+        """배경 차이 → ([밝아진 곳, 어두워진 곳, 색이 바뀐 곳], 새 윤곽선, [각 마스크의 차이 크기]).
+        빈 바닥이 없으면 None."""
+        p = self.params
+        bg = self.background
+        if bg is None:
+            self.note = "NO BACKGROUND - capture empty table (b / button)"
+            return None
+        if bg.shape != frame.shape:
+            self.note = f"BACKGROUND SIZE {bg.shape[1]}x{bg.shape[0]} != FRAME - capture again"
+            return None
+        key = int(p.blur)
+        if self._bg_cache is None or self._bg_cache[0] != key:
+            lab_b, edges_b = self._prep(bg)
+            # 빈 바닥에 원래 있던 윤곽선(구멍, 마커, 긁힘)은 1~2픽셀 흔들려도 지워지게 두껍게
+            edges_b = cv2.dilate(edges_b, self._kernel)
+            self._bg_cache = (key, lab_b, edges_b)
+        _, lab_b, edges_b = self._bg_cache
+        lab_f, edges_f = self._prep(frame)
+
+        d = lab_f - lab_b
+        # 노출·화이트밸런스가 화면 전체에서 바뀐 만큼은 빼 준다 (대부분 바닥이므로 중앙값)
+        shift = np.median(d.reshape(-1, 3), axis=0)
+        d -= shift
+        self.note = (
+            f"LIGHT CHANGED (dL {shift[0]:+.0f}) - capture empty table again"
+            if abs(shift[0]) > 25
+            else ""
+        )
+        dL = d[..., 0]
+        dC = np.hypot(d[..., 1], d[..., 2])
+        t = float(p.bg_thresh)
+        masks = [
+            (dL > t).astype(np.uint8) * 255,  # 밝아진 곳 (흰 막대)
+            (dL < -t).astype(np.uint8) * 255,  # 어두워진 곳 (회색 막대, 그림자)
+            (dC > float(p.color_thresh)).astype(np.uint8) * 255,  # 색 있는 물체
+        ]
+        out = []
+        for m in masks:
+            m = cv2.morphologyEx(m, cv2.MORPH_OPEN, self._kernel3)
+            m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, self._kernel)
+            out.append(m)
+        new_edges = cv2.bitwise_and(edges_f, cv2.bitwise_not(edges_b))
+        new_edges = cv2.dilate(new_edges, self._kernel3)
+        return out, new_edges, [dL, -dL, dC]
+
+    def _refine(self, contour, strength, t):
+        """덩어리 안에서 '강한 차이의 40%'보다 약한 테두리(블러 번짐, 옅은 그림자)를 깎는다.
+        → 막대 본체만 남아서 폭·길이·중심이 정확해진다.
+        깎고 남은 게 원래의 절반도 안 되면(막대 일부가 반사 띠에 걸림 등) 원래 윤곽선을 쓴다."""
+        x, y, w, h = cv2.boundingRect(contour)
+        blob = np.zeros((h, w), np.uint8)
+        cv2.drawContours(blob, [contour], -1, 255, -1, offset=(-x, -y))
+        vals = strength[y : y + h, x : x + w]
+        inside = vals[blob > 0]
+        if inside.size == 0:
+            return contour
+        thr = max(t, 0.4 * float(np.percentile(inside, 95)))
+        core = ((vals > thr) & (blob > 0)).astype(np.uint8) * 255
+        core = cv2.morphologyEx(core, cv2.MORPH_OPEN, self._kernel3)
+        cs, _ = cv2.findContours(core, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not cs:
+            return contour
+        best = max(cs, key=cv2.contourArea)
+        if cv2.contourArea(best) < 0.5 * cv2.contourArea(contour):
+            return contour
+        return best + np.array([[x, y]], dtype=best.dtype)
+
+    def _edge_support(self, contour, new_edges):
+        """덩어리 테두리 픽셀 중 새로 생긴 윤곽선과 겹치는 비율 (반사·그림자는 테두리가 흐릿함)."""
+        border = np.zeros(new_edges.shape, np.uint8)
+        cv2.drawContours(border, [contour], -1, 255, 3)
+        n = cv2.countNonZero(border)
+        if n == 0:
+            return 0.0
+        return cv2.countNonZero(cv2.bitwise_and(border, new_edges)) / n
+
+    def make_mask(self, frame):
+        """화면 표시용 마스크 (흰색 = 막대 후보 영역)."""
+        p = self.params
+        if p.mode == "bg":
+            r = self._bg_masks(frame)
+            if r is None:
+                return np.zeros(frame.shape[:2], np.uint8)
+            masks, _ = r
+            return cv2.bitwise_or(cv2.bitwise_or(masks[0], masks[1]), masks[2])
+        self.note = ""
+        hsv = cv2.cvtColor(self._blur(frame), cv2.COLOR_BGR2HSV)
 
         lo_s, hi_s = np.uint8(p.s_low), np.uint8(p.s_high)
         lo_v, hi_v = np.uint8(p.v_low), np.uint8(p.v_high)
@@ -242,10 +375,47 @@ class StickDetector:
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._kernel)  # 막대 안 구멍 메우기
         return mask
 
+    def _contours(self, frame):
+        """→ (막대 후보 윤곽선 목록, 표시용 마스크)."""
+        p = self.params
+        if p.mode != "bg":
+            mask = self.make_mask(frame)
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            return list(contours), mask
+
+        r = self._bg_masks(frame)
+        if r is None:
+            return [], np.zeros(frame.shape[:2], np.uint8)
+        masks, new_edges, strengths = r
+        # 밝아진 곳 / 어두워진 곳 / 색을 따로 찾는다
+        #  → 흰 막대와 회색 막대가 붙어 있어도 한 덩어리로 합쳐지지 않는다
+        cands = []
+        thresholds = [float(p.bg_thresh), float(p.bg_thresh), float(p.color_thresh)]
+        for m, strength, t in zip(masks, strengths, thresholds, strict=True):
+            contours, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for c in contours:
+                if cv2.contourArea(c) < p.min_area:
+                    continue
+                if p.edge_ratio > 0 and self._edge_support(c, new_edges) < p.edge_ratio:
+                    continue  # 테두리가 흐릿함 → 반사, 그림자, 조명 변화
+                c = self._refine(c, strength, t)
+                area = cv2.contourArea(c)
+                if area >= p.min_area:
+                    cands.append((area, c))
+        # 같은 물체가 두 마스크에 걸린 경우(예: 색 있는 막대가 밝기도 바뀜) 큰 것 하나만
+        cands.sort(key=lambda t: -t[0])
+        kept = []
+        for _area, c in cands:
+            (cx, cy), (w, h), _ = cv2.minAreaRect(c)
+            r_min = max(6.0, 0.5 * min(w, h))
+            if all(np.hypot(cx - kx, cy - ky) > r_min for kx, ky, _ in kept):
+                kept.append((cx, cy, c))
+        mask = cv2.bitwise_or(cv2.bitwise_or(masks[0], masks[1]), masks[2])
+        return [c for _, _, c in kept], mask
+
     def detect(self, frame, mapper=None):
         """프레임 → (막대 목록, 마스크). mapper가 있으면 로봇 좌표·길이·각도까지 계산."""
-        mask = self.make_mask(frame)
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contours, mask = self._contours(frame)
 
         found = []
         for c in contours:
@@ -386,8 +556,13 @@ def open_camera(index=config.CAMERA_INDEX):
             f"초점 고정 요청 {'수락' if ok2 else '거부'}"
         )
     if config.CAMERA_LOCK_EXPOSURE:
+        # DirectShow: 0.25 = 수동 노출 (드라이버마다 무시될 수 있음)
+        cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
         ok = cap.set(cv2.CAP_PROP_EXPOSURE, config.CAMERA_EXPOSURE)
         msgs.append(f"노출 고정 요청 {'수락' if ok else '거부'}")
+    if config.CAMERA_LOCK_WHITE_BALANCE:
+        ok = cap.set(cv2.CAP_PROP_AUTO_WB, 0)
+        msgs.append(f"자동 화이트밸런스 끄기 요청 {'수락' if ok else '거부'}")
 
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -409,13 +584,32 @@ _TRACKBARS = [  # (트랙바 이름, 파라미터 이름, 최대값)
     ("aspect x10", "min_aspect", 200),
     ("blur", "blur", 15),
     ("invert", "invert", 1),
+    ("mode 1=bg 0=hsv", "mode", 1),
+    ("bg diff", "bg_thresh", 120),
+    ("color diff", "color_thresh", 120),
+    ("edge % (x100)", "edge_ratio", 100),
 ]
+
+
+def _trackbar_value(params, name):
+    val = getattr(params, name)
+    if name == "min_aspect":
+        return int(round(val * 10))
+    if name == "edge_ratio":
+        return int(round(val * 100))
+    if name == "mode":
+        return 1 if val == "bg" else 0
+    return int(val)
 
 
 def _params_from_trackbars(win):
     vals = {name: cv2.getTrackbarPos(label, win) for label, name, _ in _TRACKBARS}
     vals["min_aspect"] = max(1.0, vals["min_aspect"] / 10.0)
     vals["invert"] = bool(vals["invert"])
+    vals["mode"] = "bg" if vals["mode"] else "hsv"
+    vals["edge_ratio"] = vals["edge_ratio"] / 100.0
+    vals["bg_thresh"] = max(3, vals["bg_thresh"])
+    vals["color_thresh"] = max(3, vals["color_thresh"])
     return VisionParams(**vals)
 
 
@@ -426,10 +620,16 @@ def _run_standalone(args):
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
     cv2.namedWindow(pwin, cv2.WINDOW_NORMAL)
     for label, name, mx in _TRACKBARS:
-        val = getattr(det.params, name)
-        if name == "min_aspect":
-            val = int(round(val * 10))
-        cv2.createTrackbar(label, pwin, int(val), mx, lambda _v: None)
+        cv2.createTrackbar(label, pwin, _trackbar_value(det.params, name), mx, lambda _v: None)
+    if args.bg:
+        img = cv2.imread(args.bg)
+        if img is None:
+            print(f"빈 바닥 사진을 읽을 수 없음: {args.bg}")
+            return
+        det.set_background(und(img))
+        print("[bg] 빈 바닥:", args.bg)
+    elif det.background is not None:
+        print("[bg] 빈 바닥:", config.BACKGROUND_FILE)
 
     cap, still = None, None
     if args.image:
@@ -448,6 +648,7 @@ def _run_standalone(args):
 
     mapper, show_mask, fps, t_prev = None, False, 0.0, time.time()
     sticks = []
+    bg_frames, bg_need = [], 0
     try:
         while True:
             if cap is not None:
@@ -461,6 +662,13 @@ def _run_standalone(args):
             if mapper is None:
                 mapper = load_mapper(frame.shape[1], frame.shape[0])
                 print("[map]", "없음" if mapper is None else mapper.source)
+            if bg_need > 0:  # 빈 바닥: 여러 프레임 평균
+                bg_frames.append(frame.copy())
+                bg_need -= 1
+                if bg_need == 0:
+                    det.set_background(average_frames(bg_frames), config.BACKGROUND_FILE)
+                    bg_frames = []
+                    print("[bg] 빈 바닥 저장:", config.BACKGROUND_FILE)
 
             det.params = _params_from_trackbars(pwin)
             sticks, mask = det.detect(frame, mapper)
@@ -476,10 +684,12 @@ def _run_standalone(args):
                 else ("DUMMY (not real mm)" if mapper.is_dummy else "CALIBRATED")
             )
             info = [
-                f"sticks: {len(sticks)}   fps: {fps:.1f}",
+                f"sticks: {len(sticks)}   fps: {fps:.1f}   mode: {det.params.mode}",
                 f"map: {map_txt}",
-                "q:quit  m:mask  s:save  p:params  d:print",
+                "q:quit  m:mask  s:save  p:params  d:print  b:empty table",
             ]
+            if det.note:
+                info.append(det.note)
             cv2.imshow(
                 win, draw_detections(mask if show_mask else frame, sticks, mapper, info_lines=info)
             )
@@ -494,6 +704,9 @@ def _run_standalone(args):
                 path = config.CAPTURE_DIR / time.strftime("frame_%Y%m%d_%H%M%S.png")
                 cv2.imwrite(str(path), frame)
                 print("[save]", path)
+            elif key == ord("b"):
+                print("[bg] 빈 바닥 찍는 중... (막대 치움, 로봇 HOME, 손은 화면 밖)")
+                bg_frames, bg_need = [], (15 if cap is not None else 1)
             elif key == ord("p"):
                 det.params.save()
                 print("[params] 저장:", config.VISION_PARAMS_FILE)
@@ -520,4 +733,5 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="막대 검출 단독 테스트")
     ap.add_argument("--camera", type=int, default=config.CAMERA_INDEX)
     ap.add_argument("--image", type=str, default=None)
+    ap.add_argument("--bg", type=str, default=None, help="빈 바닥 사진 (배경 차이 모드 테스트)")
     _run_standalone(ap.parse_args())
