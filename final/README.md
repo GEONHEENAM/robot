@@ -175,53 +175,31 @@ python intent.py      # GUI 없이 문장 해석만 확인
 
 ## 6단계: 음성 명령 (STT)
 
-### 엔진 3가지 (`config.STT_ENGINE`)
-| 엔진 | 장점 | 단점 |
-|---|---|---|
-| `vosk` | 빠름 (1초 미만), 짧은 대답(네/실행/취소)에 강함 | 명령 문장 목록 밖의 표현은 잘 못 알아들음 |
-| `whisper` (faster-whisper base) | 들은 대로 받아 적음 → "잡아 줄래", "막대를" 같은 다양한 표현 | 느림 (3초 발화에 1~2초 예상), 짧은 대답에 약함, 조용할 때 문장을 지어낼 수 있음 |
-| **`hybrid` (기본)** | 승인 대기 중 대답은 Vosk, 명령은 Whisper | Whisper 모델이 없으면 자동으로 Vosk만 사용 |
-
-### 설치 (인터넷 되는 곳에서 한 번, **실습실 가기 전에**)
+### 설치 (인터넷 되는 곳에서 한 번)
 ```
-pip install -r requirements.txt          (vosk, sounddevice, faster-whisper)
-python stt.py --download-whisper         (final\models\faster-whisper-base 에 저장, 약 150MB)
-pip list | findstr opencv                (opencv-contrib-python 한 줄만 있어야 정상)
+pip install vosk sounddevice
 ```
-Vosk 모델:
 1. https://alphacephei.com/vosk/models 에서 **vosk-model-small-ko-0.22.zip** 다운로드
-2. `final\models\` 안에 압축 해제 → `final\models\vosk-model-small-ko-0.22\` 안에 `am`, `conf`가 보이면 정상
-3. 이후에는 인터넷 없이 동작. `models\`는 GitHub에 안 올라가므로 **팀원도 각자 받아야 한다**
+2. `final\models\` 폴더를 만들고 그 안에 압축 해제 → `final\models\vosk-model-small-ko-0.22\` 안에 `am`, `conf` 같은 폴더가 보이면 정상
+3. 이후에는 인터넷 없이 동작
 
-### 인식률 테스트 / 엔진 비교
+### 인식률 테스트 (1일차에 먼저)
 ```
-python stt.py --devices              # 마이크 번호 확인 → 필요하면 config.STT_DEVICE
-python stt.py                        # Enter = 명령 녹음, c = 승인어 녹음 → 결과·해석·시간
-python stt.py --engine whisper       # 엔진 골라서
-python stt.py --compare 3            # 문장 15개 × 3회를 한 번씩 녹음 → vosk / whisper / hybrid 정답률·시간 비교
-python stt.py --eval logs\stt_compare_날짜   # 저장된 녹음으로 다시 비교 (설정 바꾼 뒤)
+python stt.py --devices      # 마이크 번호 확인 → 필요하면 config.STT_DEVICE에 입력
+python stt.py                # Enter로 녹음 시작/끝, 인식 결과·해석·시간 확인
+python stt.py --test 5       # 명령 10개 × 5회 → 정답률표 (logs/stt_test_*.csv)
+python stt.py --test 5 --mode free   # 문법 제한 없이 비교
 ```
-- `--compare`는 녹음을 wav로 남긴다 (`logs/stt_compare_*/`). 결과표(`results.csv`)는 발표 자료로 그대로 쓸 수 있다
-- 테스트 문장에는 문법 목록에 없는 표현("왼쪽 막대 좀 잡아 줄래")도 섞여 있다. 엔진 차이가 여기서 드러난다
-- 정답 기준: 글자가 같은지가 아니라 **해석된 명령이 같은지** (승인어는 승인어끼리)
-
-### Vosk 문법 보강
-- 목록에 `[unk]`(모름)을 넣어서, 목록에 없는 말을 억지로 비슷한 명령으로 바꾸지 않는다
-- 모델 사전에 없는 단어가 든 문장은 목록에서 뺀다. 빠진 단어는 GUI 작업 로그에 `[STT] 참고: Vosk 사전에 없는 단어 ...`로 나온다
-- 동사 보강: 집어/잡아/옮겨/놔/둬 + "~ 줘"
-
-### Whisper 주의
-- 조용하거나 잡음만 있으면 "감사합니다" 같은 문장을 지어낼 수 있다 → 음성 구간 검출 + 알려진 문장 걸러 내기
-- 숫자를 "2번째 칸"처럼 쓴다 → `intent.py`가 숫자 표기도 해석하도록 보강함
-- 처음 GUI를 켤 때 모델 로드에 몇 초 더 걸린다
-- 느리면 `config.WHISPER_BEAM_SIZE`를 1로, 그래도 느리면 `STT_ENGINE = "vosk"`
+- 기본 모드 `grammar_then_free`: 명령어 단어로 제한해 인식 → 결과가 비면 제한 없이 재인식.
+- 문법 제한은 정해진 명령에 강하지만, **엉뚱한 말도 비슷한 명령으로 바꿔 버린다.** 그래서 GUI는 항상 승인을 받는다.
+- 두 모드 정답률을 비교해서 `config.STT_MODE`를 정하고, 결과표는 발표 자료로 쓴다.
 
 ### GUI에서
-- 시작할 때 모델을 자동으로 불러온다. "STT 준비됨 (hybrid)"가 뜨면 사용 가능 (Whisper가 없으면 `vosk`로 표시)
-- **Space를 누르고 있는 동안 녹음 → 떼면 인식.** 입력란에 글을 쓰는 중에는 Space가 녹음으로 동작하지 않는다
-- 승인 대기 중에는 짧은 대답(네/실행/취소)을 먼저 기대하고, 목록에 없는 말이면 새 명령으로 처리한다
-- 모델이나 패키지가 없으면 "STT 꺼짐 (텍스트 입력만)"으로 표시되고 텍스트 명령은 그대로 쓸 수 있다
-- 시끄러운 실습실에서는 노트북 내장 마이크보다 헤드셋 마이크가 확실히 낫다
+- 시작할 때 모델을 자동으로 불러온다 (몇 초). "STT 준비됨"이 뜨면 사용 가능.
+- **Space를 누르고 있는 동안 녹음 → 떼면 인식.** 입력란에 글을 쓰는 중에는 Space가 녹음으로 동작하지 않는다.
+- 버튼 [누르고 말하기]를 마우스로 누르고 있어도 같다.
+- 모델이나 패키지가 없으면 "STT 꺼짐 (텍스트 입력만)"으로 표시되고 텍스트 명령은 그대로 쓸 수 있다.
+- 시끄러운 실습실에서는 노트북 내장 마이크보다 헤드셋 마이크가 확실히 낫다.
 
 ## 음성 응답 (TTS, `tts.py`)
 
