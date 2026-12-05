@@ -1,4 +1,4 @@
-# 협동로봇(M0609) 비전·음성 집기 프로젝트 — 1~7단계 코드
+# 협동로봇(M0609) 비전·음성 집기 프로젝트 — 1~8단계 코드
 
 고정 USB 웹캠으로 테이블 위 막대를 찾고, 음성·텍스트 명령이나 GUI에서 고른 막대를
 두산 M0609가 집어 지정 칸에 놓는다. "길이 순서대로 정렬해"로 여러 막대를 길이순으로 배열할 수 있다.
@@ -19,9 +19,11 @@
 | `calibrate.py` | 3 | 카메라↔로봇 캘리브레이션 (calib/H.npy 생성) + 검증 모드 |
 | `intent.py` | 5 | 문장 → 의도 (규칙 기반 키워드). 단독 실행으로 문장 해석 확인 |
 | `planner.py` | 5 | 의도 + 검출 목록 → 실행 계획 (애매하면 거부, 정렬 시 다음 막대 재매칭) |
-| `stt.py` | 6 | Vosk 한국어 음성 인식 + 녹음. 단독 실행으로 인식률 테스트 |
+| `stt.py` | 6 | 녹음 + 음성 인식 엔진 선택 (cloud = OpenAI / vosk = 로컬), 엔진 비교 테스트 |
 | `tts.py` | - | 음성 응답 (윈도우 SAPI) |
 | `pointing.py` | 7 | 손가락으로 가리켜 막대 고르기 (MediaPipe 손 인식 + 선택 판정). 단독 실행으로 확인 |
+| `cloud.py` | 8 | OpenAI 음성 인식 + LLM 명령 해석 (키: 환경변수 OPENAI_API_KEY 또는 final/.env) |
+| `llm_cases.py`, `prompts/` | 8 | LLM 회귀 테스트 34문장, 해석 프롬프트 (버전별 파일) |
 
 실행 중 생기는 파일: `vision_params.json`(검출 파라미터), `calib/`(H.npy, 보고서, 결과 사진), `captures/`(저장 프레임), `logs/`(명령 이력, STT 테스트 결과)
 직접 넣어야 하는 폴더: `models/vosk-model-small-ko-0.22/` (6단계)
@@ -175,9 +177,12 @@ python intent.py      # GUI 없이 문장 해석만 확인
 
 ## 6단계: 음성 명령 (STT)
 
+엔진은 `config.STT_ENGINE`: **`cloud`(기본, OpenAI → 8단계)** / `vosk`(로컬).
+cloud도 인터넷·키가 없거나 오류가 나면 Vosk로 대신 인식하므로 **Vosk 모델은 항상 설치해 둘 것.**
+
 ### 설치 (인터넷 되는 곳에서 한 번)
 ```
-pip install vosk sounddevice
+pip install -r requirements.txt
 ```
 1. https://alphacephei.com/vosk/models 에서 **vosk-model-small-ko-0.22.zip** 다운로드
 2. `final\models\` 폴더를 만들고 그 안에 압축 해제 → `final\models\vosk-model-small-ko-0.22\` 안에 `am`, `conf` 같은 폴더가 보이면 정상
@@ -189,9 +194,11 @@ python stt.py --devices      # 마이크 번호 확인 → 필요하면 config.S
 python stt.py                # Enter로 녹음 시작/끝, 인식 결과·해석·시간 확인
 python stt.py --test 5       # 명령 10개 × 5회 → 정답률표 (logs/stt_test_*.csv)
 python stt.py --test 5 --mode free   # 문법 제한 없이 비교
+python stt.py --compare 3    # 같은 녹음으로 vosk / cloud 비교 → logs/stt_compare_*/results.csv
 ```
-- 기본 모드 `grammar_then_free`: 명령어 단어로 제한해 인식 → 결과가 비면 제한 없이 재인식.
-- 문법 제한은 정해진 명령에 강하지만, **엉뚱한 말도 비슷한 명령으로 바꿔 버린다.** 그래서 GUI는 항상 승인을 받는다.
+- Vosk 기본 모드 `grammar_then_free`: 명령어 단어로 제한해 인식 → 결과가 비면 제한 없이 재인식.
+- 목록에 `[unk]`(모름)을 넣어서 목록에 없는 말을 억지로 비슷한 명령으로 바꾸지 않게 했다. 그래도 GUI는 항상 승인을 받는다.
+- 모델 사전에 없는 단어가 든 문장은 목록에서 빠지고, GUI 작업 로그에 `[STT] 참고: Vosk 사전에 없는 단어 ...`로 나온다.
 - 두 모드 정답률을 비교해서 `config.STT_MODE`를 정하고, 결과표는 발표 자료로 쓴다.
 
 ### GUI에서
@@ -200,6 +207,54 @@ python stt.py --test 5 --mode free   # 문법 제한 없이 비교
 - 버튼 [누르고 말하기]를 마우스로 누르고 있어도 같다.
 - 모델이나 패키지가 없으면 "STT 꺼짐 (텍스트 입력만)"으로 표시되고 텍스트 명령은 그대로 쓸 수 있다.
 - 시끄러운 실습실에서는 노트북 내장 마이크보다 헤드셋 마이크가 확실히 낫다.
+
+## 8단계: OpenAI 음성 인식 + LLM 명령 해석 (`cloud.py`)
+
+```
+말 → [승인 대기 중이면 Vosk 짧은 대답 문법 먼저 (네/실행/취소)]
+   → OpenAI 음성 인식 (gpt-transcribe, 한국어 + 명령 단어 힌트) → 글자
+   → LLM(gpt-6-luna)이 정해진 JSON으로 해석 (프롬프트 v3: prompts/robot_command_v3.txt)
+   → validate()/to_intent()가 필드 간 규칙까지 다시 검사 (위반이면 UNKNOWN = 실행 안 함)
+   → 계획 → 되읽기(TTS) → 승인 → 실행
+```
+
+### 왜 LLM이 먼저인가 (`config.INTENT_ORDER = "llm_first"`)
+같은 34문장(`llm_cases.py`)으로 비교한 결과:
+
+| 해석 방식 | 정답 | 비고 |
+|---|---|---|
+| 규칙 파서만 (`intent.py`) | 21/34 | "오른쪽에서 두 번째", "4번 칸", "육번 칸", "A는 1번에 놓고 B는 3번에", "왼쪽 거 말고" 5개를 **PICK으로 잘못 해석** (다른 막대·엉뚱한 칸) |
+| LLM 프롬프트 v3 | 33~34/34 | 위 5개를 모두 UNKNOWN(거부)으로 처리. 실행마다 1문장("네 그렇게 놔 줘")이 흔들림 |
+
+- 그래서 명령 문장은 LLM이 먼저 해석하고, 규칙 파서는 **인터넷·키가 없거나 호출이 실패했을 때만** 쓴다
+- 규칙 파서만 쓸 때, 규칙이 틀리게 읽는 문장(말고/빼고/대신, "~에서 N번째", 4번 이상 칸, 5번째 이상 막대, 명령 두 개)은 **해석을 거부**한다 → 위 34문장 기준으로 틀린 명령을 실행하는 경우 0건 (테스트로 확인)
+- 승인 대기 중에 대상 없는 동작("네 그렇게 놔 줘")이 오면 계획을 지우지 않고 "네 또는 아니오로 대답해 주세요"라고 다시 묻는다
+- LLM은 해석만 한다. 로봇 명령은 계획·승인을 거쳐야 나간다. 요청은 `store=False` (OpenAI에 저장 안 함)
+
+### 준비
+```
+pip install -r requirements.txt               (openai 포함)
+setx OPENAI_API_KEY "sk-..."                  (한 번. 실행 후 터미널을 새로 열어야 적용)
+  또는 final\.env 파일에 OPENAI_API_KEY=sk-...   (pip install python-dotenv 필요, .gitignore에 있음)
+python cloud.py "오른쪽에 있는 길쭉한 거 두 번째 칸에 좀 놔 줘"   (LLM 해석만 시험)
+python cloud.py --test 2                       (34문장 회귀 테스트 2회 → logs/llm_eval_*.csv)
+python stt.py                                  (엔진 = cloud 확인 후 말해 보기)
+python stt.py --compare 3                      (vosk / cloud 같은 녹음으로 비교)
+```
+
+### 프롬프트를 고칠 때
+1. `prompts/robot_command_v3.txt`를 직접 고치지 말고 `robot_command_v4.txt`처럼 새 파일로 만든다
+2. `config.OPENAI_INTENT_PROMPT`를 새 파일 이름으로 바꾼다
+3. `python cloud.py --test 2`로 **2회 이상** 돌린다 (한 곳을 고치면 다른 곳이 깨질 수 있고, 같은 입력도 실행마다 결과가 달라질 수 있음)
+4. JSON 형식(enum)을 바꾸면 `cloud.py`의 `INTENT_SCHEMA`, `validate()`, `to_intent()`도 같이 바꾼다
+
+### 주의
+- **API 키를 코드·config·GitHub에 절대 넣지 말 것.** 환경변수나 `.env`로만
+- 비용이 든다 (음성 인식 + LLM 호출마다). `--test`, `--compare`를 여러 번 돌리면 쌓인다
+- 지연: 녹음 업로드 + 인식 + LLM 해석으로 한 명령에 1~3초 정도 예상
+- 음성이 외부 서버로 나간다
+- 모델 이름은 `config.OPENAI_STT_MODEL`, `OPENAI_INTENT_MODEL`. 바뀌면 여기만 고친다
+  (whisper-1, gpt-4o-transcribe 같은 예전 음성 모델은 2027-02-26에 종료 예정이라 gpt-transcribe를 기본으로 함)
 
 ## 음성 응답 (TTS, `tts.py`)
 

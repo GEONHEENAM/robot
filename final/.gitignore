@@ -4,3 +4,4 @@ logs/
 captures/
 calib/
 vision_params.json
+.env

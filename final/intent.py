@@ -49,10 +49,10 @@ ORDINAL_PATTERNS = [  # (정규식, 번호) — "이번"은 "이번에"와 헷�
     (r"세번째|셋째|3번째|3번", 3),
     (r"네번째|넷째|4번째|4번", 4),
 ]
-SLOT_PATTERNS = [  # 칸을 직접 말한 경우
-    (r"(첫번째|첫|1번|일번|1)칸|(첫번째|첫|1번|일번|1)자리|p1|피일|피원", 1),
-    (r"(두번째|두|2번|이번|2)칸|(두번째|두|2번|이번|2)자리|p2|피이|피투", 2),
-    (r"(세번째|세|3번|삼번|3)칸|(세번째|세|3번|삼번|3)자리|p3|피삼|피쓰리", 3),
+SLOT_PATTERNS = [  # 칸을 직접 말한 경우 (클라우드 음성 인식은 "1번째 칸"처럼 숫자로 쓴다)
+    (r"(첫번째|1번째|첫|1번|일번|1)(칸|자리)|p1|피일|피원", 1),
+    (r"(두번째|2번째|두|2번|이번|2)(칸|자리)|p2|피이|피투", 2),
+    (r"(세번째|3번째|세|3번|삼번|3)(칸|자리)|p3|피삼|피쓰리", 3),
 ]
 SORT_WORDS = ["정렬", "순서대로", "순서로", "줄세워", "배열", "나열"]
 SORT_DESC_WORDS = ["긴것부터", "긴거부터", "긴순", "긴막대부터", "내림차순", "큰것부터", "긴것먼저"]
@@ -65,7 +65,8 @@ SORT_ASC_WORDS = [
     "작은것부터",
     "짧은것먼저",
 ]
-HOME_WORDS = ["홈", "원위치", "처음위치", "제자리", "초기위치", "기본위치"]
+HOME_WORDS = ["홈", "원위치", "처음위치", "처음자리", "제자리", "초기위치", "기본위치"]
+PICK_VERBS = ["집어", "잡아", "옮겨", "놔", "놓아", "놓아줘", "가져", "들어", "둬", "올려"]
 # 승인어는 짧은 단어("네", "응")가 다른 문장 속에 섞여 오인되지 않도록 "문장 전체"로 비교한다
 CONFIRM_EXACT = {
     "실행",
@@ -82,11 +83,29 @@ CONFIRM_EXACT = {
     "그래",
     "해",
     "해줘",
+    "그렇게해",
+    "그렇게해줘",
 }
 CONFIRM_PREFIX = ("실행", "진행")
+CONFIRM_LEAD = re.compile(
+    r"^(네|예|응|좋아|그래)+"
+)  # "네, 실행해 주세요" → 앞의 "네"를 떼고 다시 확인
 CANCEL_WORDS = ["취소", "아니", "그만", "멈춰", "정지", "스톱", "하지마"]
 
 POSITION_KO = {"left": "왼쪽", "center": "가운데", "right": "오른쪽"}
+# 규칙 파서가 틀리게 읽는 문장 (34문장 비교 테스트에서 확인). LLM이 없으면 해석을 거부한다.
+#   "왼쪽 거 말고 오른쪽 거"  → 규칙은 왼쪽을 집음
+#   "오른쪽에서 두 번째"       → 규칙은 왼쪽 기준 두 번째를 집음 (다른 막대)
+#   "왼쪽 거 4번 칸에", "육번 칸" → 규칙은 칸을 버리거나 4번을 막대 순서로 읽음
+#   "A는 1번에 놓고 B는 3번에" → 규칙은 앞의 것만 해석
+NEEDS_LLM_WORDS = ["말고", "아니고", "빼고", "대신", "제외"]
+NEEDS_LLM_PATTERNS = [
+    r"(왼쪽|오른쪽|왼편|오른편|좌측|우측|가운데|중간)(에서|부터)",  # 기준점을 바꾼 순서
+    r"(네|다섯|여섯|일곱|여덟|아홉|열)번째(칸|자리)",  # 4번째 이상 칸
+    r"([4-9]|1[0-9]|사|오|육|칠|팔|구|십)번?(칸|자리)",  # 4번 이상 칸
+    r"(다섯|여섯|일곱|여덟|아홉|열)번째|[5-9]번째|오번째",  # 5번째 이상 막대
+    r"(놓고|두고|옮기고|집고|잡고|놔두고).*(놔|둬|옮겨|집어|잡아|놓아)",  # 명령 두 개
+]
 
 
 def normalize(text):
@@ -141,11 +160,20 @@ def is_confirm(text):
     t = normalize(text)
     if not t or _contains(t, CANCEL_WORDS):
         return False
-    return t in CONFIRM_EXACT or t.startswith(CONFIRM_PREFIX)
+    if t in CONFIRM_EXACT or t.startswith(CONFIRM_PREFIX):
+        return True
+    rest = CONFIRM_LEAD.sub("", t)
+    return bool(rest) and (rest in CONFIRM_EXACT or rest.startswith(CONFIRM_PREFIX))
 
 
 def is_cancel(text):
     return _contains(normalize(text), CANCEL_WORDS)
+
+
+def needs_llm(text):
+    """규칙으로 해석하면 틀리기 쉬운 문장 (부정·제외, 기준점 변경, 범위 밖 번호, 명령 두 개)."""
+    t = normalize(text)
+    return _contains(t, NEEDS_LLM_WORDS) or any(re.search(p, t) for p in NEEDS_LLM_PATTERNS)
 
 
 # ============================================================
@@ -251,7 +279,7 @@ def parse(text):
             target = ("position", side0)
 
     if target is None:
-        if _contains(t, ["집어", "잡아", "옮겨", "놔", "놓아", "가져", "들어"]):
+        if _contains(t, PICK_VERBS):
             if dest_slot is not None:
                 return ParseResult(
                     Intent("PICK", target=("only", None), dest_slot=dest_slot, text=text)
@@ -292,12 +320,12 @@ def grammar_phrases():
         + [f"{p}으로" for p in pos]
         + ["첫 번째 칸에", "두 번째 칸에", "세 번째 칸에"]
     )
-    verbs = ["집어", "옮겨", "놔", "놓아", "집어 줘", "옮겨 줘", "놔 줘"]
+    verbs = ["집어", "잡아", "옮겨", "놔", "놓아", "둬", "집어 줘", "잡아 줘", "옮겨 줘", "놔 줘"]
     phrases = []
     for tg in targets:
-        phrases.append(f"{tg} 집어")
+        phrases += [f"{tg} 집어", f"{tg} 잡아", f"{tg} 집어 줘"]
         for d in dests:
-            phrases += [f"{tg} {d} 놔", f"{tg} {d} 옮겨"]
+            phrases += [f"{tg} {d} 놔", f"{tg} {d} 옮겨", f"{tg} {d} 놔 줘", f"{tg} {d} 옮겨 줘"]
     phrases += [
         "길이 순서대로 정렬해",
         "짧은 것부터 정렬해",
@@ -315,6 +343,28 @@ def grammar_phrases():
     ]
     phrases += pos + verbs + ["막대", "칸", "거", "제일", "가장", "긴", "짧은"]
     return sorted(set(phrases))
+
+
+def confirm_phrases():
+    """승인 대기 중에 들을 짧은 대답 목록 (Vosk 문법). 승인어 + 취소어."""
+    return [
+        "실행",
+        "실행해",
+        "실행해 줘",
+        "진행",
+        "진행해",
+        "네",
+        "예",
+        "응",
+        "좋아",
+        "그래",
+        "오케이",
+        "취소",
+        "아니",
+        "아니요",
+        "그만",
+        "멈춰",
+    ]
 
 
 if __name__ == "__main__":
