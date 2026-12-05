@@ -32,7 +32,6 @@ CAMERA_DISABLE_AUTOFOCUS = True  # 자동초점 끄기 요청 (내장 카메라�
 CAMERA_FOCUS = 0  # 자동초점을 끈 뒤 고정할 초점 값 (웹캠마다 다름 → 현장 조정)
 CAMERA_LOCK_EXPOSURE = False  # 노출 고정 (웹캠이 오면 True로 바꿔서 시험)
 CAMERA_EXPOSURE = -6  # DirectShow 노출 값 (로그 스케일, 웹캠마다 다름)
-CAMERA_LOCK_WHITE_BALANCE = False  # 자동 화이트밸런스 끄기 (배경 차이 모드에서 색이 흔들리면 True)
 
 # ============================================================
 # 파일 경로
@@ -40,7 +39,6 @@ CAMERA_LOCK_WHITE_BALANCE = False  # 자동 화이트밸런스 끄기 (배경 �
 VISION_PARAMS_FILE = BASE_DIR / "vision_params.json"  # GUI/단독 실행에서 저장한 HSV 등
 HOMOGRAPHY_FILE = BASE_DIR / "calib" / "H.npy"  # 3단계 캘리브레이션 결과 (픽셀 → 로봇 XY)
 CAMERA_CALIB_FILE = BASE_DIR / "calib" / "camera.npz"  # (선택) 렌즈 왜곡 보정값 K, dist
-BACKGROUND_FILE = BASE_DIR / "calib" / "background.png"  # 배경 차이 검출용 빈 바닥 사진
 CAPTURE_DIR = BASE_DIR / "captures"  # 저장한 프레임
 LOG_DIR = BASE_DIR / "logs"  # 명령 이력 CSV 등
 

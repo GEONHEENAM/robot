@@ -11,8 +11,6 @@
     hybrid: 승인 대기 중의 짧은 대답은 Vosk 문법, 명령 문장은 Whisper.
     정렬은 PICK을 여러 번 보내며, 매번 새 스냅샷에서 다음 막대를 다시 찾는다.
   - 음성 응답 (tts.py): 계획을 말로 되묻고 결과를 알려준다. [음성 응답] 체크박스로 끄기.
-  - 검출 방식 (카메라 설정 탭): HSV 색 / 배경 차이 + 윤곽선.
-    배경 차이는 [빈 바닥 찍기]로 막대 없는 바닥을 먼저 저장해야 한다 (calib/background.png).
   - 손가락으로 가리켜 집기 (7단계, pointing.py): [가리켜 집기]를 켜면
     검지로 막대를 3초 가리킴 → 선택 → 브이 1초 = 승인 / 손바닥 1초 = 취소
     → 손이 화면에서 1.5초 안 보이면 새 스냅샷으로 막대 위치를 다시 확인한 뒤 PICK.
@@ -84,7 +82,6 @@ from vision import (
     StickDetector,
     Undistorter,
     VisionParams,
-    average_frames,
     draw_detections,
     load_mapper,
     open_camera,
@@ -168,7 +165,6 @@ class CameraWorker(QThread):
     hands_status = pyqtSignal(str, bool)  # 손 인식 켜짐/실패 메시지, 성공 여부
     mapper_ready = pyqtSignal(object)
     failed = pyqtSignal(str)
-    background_saved = pyqtSignal(str)  # 빈 바닥 저장 완료 메시지
 
     def __init__(self, index, params, parent=None):
         super().__init__(parent)
@@ -180,25 +176,6 @@ class CameraWorker(QThread):
         self.want_hands = False  # GUI가 바꾸면 다음 프레임부터 반영 (모델은 이 스레드에서 만든다)
         self.hands = None
         self.hand_connections = []
-        self._bg_need = 0  # 빈 바닥: 남은 평균 프레임 수
-        self._bg_frames = []
-
-    def request_background(self, n=15):
-        """다음 n 프레임을 평균해서 빈 바닥으로 저장한다 (GUI 스레드에서 호출)."""
-        self._bg_frames = []
-        self._bg_need = n
-
-    def _collect_background(self, frame):
-        self._bg_frames.append(frame.copy())
-        self._bg_need -= 1
-        if self._bg_need > 0:
-            return
-        bg = average_frames(self._bg_frames)
-        self._bg_frames = []
-        self.detector.set_background(bg, save_path=config.BACKGROUND_FILE)
-        self.background_saved.emit(
-            f"빈 바닥 저장: {config.BACKGROUND_FILE} ({bg.shape[1]}x{bg.shape[0]})"
-        )
 
     def _sync_hands(self):
         if self.want_hands and self.hands is None:
@@ -248,8 +225,6 @@ class CameraWorker(QThread):
                 if self.mapper is None:
                     self.mapper = load_mapper(frame.shape[1], frame.shape[0])
                     self.mapper_ready.emit(self.mapper)
-                if self._bg_need > 0:
-                    self._collect_background(frame)
                 sticks, mask = self.detector.detect(frame, self.mapper)
                 self._sync_hands()
                 hand = None
@@ -682,53 +657,14 @@ class MainWindow(QWidget):
         g.addWidget(self.invert_chk, 2, 2, 1, 2)
         g.addWidget(self.btn_param_save, 2, 4)
         g.addWidget(self.btn_param_default, 2, 5)
-
-        # --- 배경 차이 모드 ---
-        self.mode_combo = QComboBox()
-        self.mode_combo.addItem("배경 차이 + 윤곽선", "bg")
-        self.mode_combo.addItem("HSV 색 범위", "hsv")
-        self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData(self.params.mode)))
-        self.bg_thresh_spin = QSpinBox()
-        self.bg_thresh_spin.setRange(3, 120)
-        self.bg_thresh_spin.setValue(int(self.params.bg_thresh))
-        self.color_thresh_spin = QSpinBox()
-        self.color_thresh_spin.setRange(3, 120)
-        self.color_thresh_spin.setValue(int(self.params.color_thresh))
-        self.edge_ratio_spin = QDoubleSpinBox()
-        self.edge_ratio_spin.setRange(0.0, 1.0)
-        self.edge_ratio_spin.setSingleStep(0.05)
-        self.edge_ratio_spin.setValue(float(self.params.edge_ratio))
-        self.btn_bg_capture = QPushButton("빈 바닥 찍기")
-        self.btn_bg_capture.setToolTip(
-            "막대를 모두 치우고, 로봇은 HOME, 손은 화면 밖에 둔 상태에서 누른다.\n"
-            "15프레임을 평균해서 calib/background.png로 저장한다."
-        )
-        self.bg_status = QLabel(
-            "빈 바닥: 저장됨" if config.BACKGROUND_FILE.is_file() else "빈 바닥: 없음"
-        )
-        g.addWidget(QLabel("검출 방식"), 3, 0)
-        g.addWidget(self.mode_combo, 3, 1)
-        g.addWidget(QLabel("밝기 차이"), 3, 2)
-        g.addWidget(self.bg_thresh_spin, 3, 3)
-        g.addWidget(QLabel("색 차이"), 3, 4)
-        g.addWidget(self.color_thresh_spin, 3, 5)
-        g.addWidget(QLabel("윤곽선 비율"), 3, 6)
-        g.addWidget(self.edge_ratio_spin, 3, 7)
-        g.addWidget(self.btn_bg_capture, 4, 0, 1, 2)
-        g.addWidget(self.bg_status, 4, 2, 1, 6)
         note = QLabel(
-            "· 배경 차이: 빈 바닥 사진과 비교해 달라진 곳 중"
-            " 테두리가 또렷하고 길쭉한 것만 막대로 본다 (H/S/V 값은 안 씀)\n"
-            "· 막대를 놓치면 밝기 차이를 낮추고,"
-            " 바닥 반사가 잡히면 밝기 차이나 윤곽선 비율을 올린다\n"
-            "· 카메라를 건드렸거나 조명이 바뀌면 빈 바닥을 다시 찍는다\n"
-            "· [보기: 마스크]로 바꾸면 흰색 = 막대 후보 영역 (윤곽선 검사 전)\n"
+            "· H 하한 > H 상한이면 빨강처럼 0/179를 넘나드는 범위로 처리\n"
+            "· [보기: 마스크]로 바꾸면 흰색 = 막대로 인식된 영역\n"
             "· 저장하면 vision_params.json에 기록되고 vision.py 단독 실행과 공유"
         )
         note.setStyleSheet("color:#555;")
-        note.setWordWrap(True)
-        g.addWidget(note, 5, 0, 1, 8)
-        g.setRowStretch(6, 1)
+        g.addWidget(note, 3, 0, 1, 8)
+        g.setRowStretch(4, 1)
         return w
 
     # ---- 퀴즈3의 위치 테이블 그대로 ----
@@ -810,11 +746,6 @@ class MainWindow(QWidget):
             sp.valueChanged.connect(self.on_params_changed)
         self.aspect_spin.valueChanged.connect(self.on_params_changed)
         self.invert_chk.toggled.connect(self.on_params_changed)
-        self.mode_combo.currentIndexChanged.connect(self.on_params_changed)
-        self.bg_thresh_spin.valueChanged.connect(self.on_params_changed)
-        self.color_thresh_spin.valueChanged.connect(self.on_params_changed)
-        self.edge_ratio_spin.valueChanged.connect(self.on_params_changed)
-        self.btn_bg_capture.clicked.connect(self.capture_background)
         self.btn_param_save.clicked.connect(self.save_params)
         self.btn_param_default.clicked.connect(self.reset_params)
 
@@ -907,7 +838,6 @@ class MainWindow(QWidget):
             w.failed.connect(lambda m: self.log(f"[카메라 오류] {m}"))
             w.finished.connect(self.on_camera_finished)
             w.hands_status.connect(self.on_hands_status)
-            w.background_saved.connect(self.on_background_saved)
             w.want_hands = self.point_on
             self.cam_worker = w
             w.start()
@@ -983,10 +913,6 @@ class MainWindow(QWidget):
                 else "  (STALE - take new snapshot)"
             ),
         ]
-        det = getattr(self.cam_worker, "detector", None)
-        note = det.note if det is not None else ""
-        if note:
-            info.append(note)
         targets = []
         if self.plan is not None:  # 승인 대기 중인 계획
             targets = [
@@ -1038,13 +964,7 @@ class MainWindow(QWidget):
     def current_params(self):
         vals = {name: sp.value() for name, sp in self.param_spins.items()}
         return VisionParams(
-            min_aspect=self.aspect_spin.value(),
-            invert=self.invert_chk.isChecked(),
-            mode=self.mode_combo.currentData(),
-            bg_thresh=self.bg_thresh_spin.value(),
-            color_thresh=self.color_thresh_spin.value(),
-            edge_ratio=self.edge_ratio_spin.value(),
-            **vals,
+            min_aspect=self.aspect_spin.value(), invert=self.invert_chk.isChecked(), **vals
         )
 
     def on_params_changed(self, *_):
@@ -1063,55 +983,9 @@ class MainWindow(QWidget):
             sp.blockSignals(True)
             sp.setValue(int(getattr(d, name)))
             sp.blockSignals(False)
-        others = [
-            self.aspect_spin,
-            self.invert_chk,
-            self.mode_combo,
-            self.bg_thresh_spin,
-            self.color_thresh_spin,
-            self.edge_ratio_spin,
-        ]
-        for wdg in others:
-            wdg.blockSignals(True)
         self.aspect_spin.setValue(d.min_aspect)
         self.invert_chk.setChecked(d.invert)
-        self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData(d.mode)))
-        self.bg_thresh_spin.setValue(d.bg_thresh)
-        self.color_thresh_spin.setValue(d.color_thresh)
-        self.edge_ratio_spin.setValue(d.edge_ratio)
-        for wdg in others:
-            wdg.blockSignals(False)
         self.on_params_changed()
-
-    def capture_background(self):
-        """빈 바닥 저장. 로봇 팔·손·막대가 찍히면 그 자리는 나중에 막대를 못 찾는다."""
-        if self.cam_worker is None:
-            self.log("빈 바닥: 카메라를 먼저 시작")
-            return
-        if self.robot_connected() and not self.robot_at_home:
-            self.log("빈 바닥: 로봇이 HOME이 아님 → HOME 후 다시 (팔이 찍히면 안 됨)")
-            return
-        if self.busy or self.seq is not None:
-            self.log("빈 바닥: 로봇 작업 중")
-            return
-        if self.point_on and self.hand_present:
-            self.log("빈 바닥: 화면에 손이 보임 → 손을 치우고 다시")
-            return
-        if self.live_sticks and self.params.mode != "bg":
-            self.log(
-                f"빈 바닥: 지금 막대 {len(self.live_sticks)}개가 보임 (HSV 기준) → 치웠는지 확인"
-            )
-        self.bg_status.setText("빈 바닥: 찍는 중 (15프레임)...")
-        self.btn_bg_capture.setEnabled(False)
-        self.cam_worker.request_background(15)
-
-    def on_background_saved(self, msg):
-        self.log(msg)
-        self.bg_status.setText("빈 바닥: 저장됨 (" + time.strftime("%H:%M:%S") + ")")
-        self.btn_bg_capture.setEnabled(True)
-        # 바닥 기준이 바뀌었으니 예전 스냅샷 막대 위치는 다시 찍는 게 맞다
-        if self.snap_sticks:
-            self.log("빈 바닥이 바뀌었음 → 막대를 다시 놓은 뒤 스냅샷을 새로 찍을 것")
 
     # ---------------- 스냅샷 / 선택 ----------------
     def snapshot_valid(self):
