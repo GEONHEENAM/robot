@@ -6,5 +6,7 @@
 vosk
 sounddevice
 faster-whisper>=1.0
+# Step 8: OpenAI speech recognition + LLM command parsing (key: env OPENAI_API_KEY)
+openai>=1.66
 # TTS (tts.py). Without it, PowerShell is used instead.
 pywin32; sys_platform == "win32"

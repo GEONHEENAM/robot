@@ -9,6 +9,7 @@
   - 음성/텍스트 명령 (5~6단계): 문장 → 의도(intent.py) → 실행 계획(planner.py) → 승인 → 실행
     Space를 누르고 있는 동안 녹음 → 떼면 인식(stt.py, config.STT_ENGINE). 텍스트 입력란도 같은 경로.
     hybrid: 승인 대기 중의 짧은 대답은 Vosk 문법, 명령 문장은 Whisper.
+    cloud: OpenAI 음성 인식 (실패하면 로컬). 규칙으로 못 알아들은 문장은 LLM이 해석 (cloud.py).
     정렬은 PICK을 여러 번 보내며, 매번 새 스냅샷에서 다음 막대를 다시 찾는다.
   - 음성 응답 (tts.py): 계획을 말로 되묻고 결과를 알려준다. [음성 응답] 체크박스로 끄기.
   - 검출 방식 (카메라 설정 탭): HSV 색 / 배경 차이 + 윤곽선.
@@ -45,12 +46,13 @@ import datetime
 import sys
 import time
 
+import cloud
 import config
 import cv2
 import pointing
 import stt
 import tts
-from intent import is_cancel, is_confirm, parse
+from intent import is_cancel, is_confirm, needs_llm, parse
 from planner import Plan, Step, make_plan, rematch
 from PyQt6.QtCore import QEvent, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QFont, QImage, QPixmap
@@ -304,6 +306,26 @@ class SttRecognizeWorker(QThread):
             self.done.emit({"text": "", "error": str(e)})
 
 
+class LlmParseWorker(QThread):
+    """규칙 파서가 못 알아들은 문장을 LLM으로 해석 (네트워크라 GUI 스레드에서 하지 않음)."""
+
+    done = pyqtSignal(dict)
+
+    def __init__(self, parser, text, source, parent=None):
+        super().__init__(parent)
+        self.parser = parser
+        self.text = text
+        self.source = source
+
+    def run(self):
+        try:
+            res = self.parser.parse(self.text)
+        except Exception as e:
+            res = {"intent": None, "action": "UNKNOWN", "error": str(e), "reason": ""}
+        res["text"], res["source"] = self.text, self.source
+        self.done.emit(res)
+
+
 # ========================= 메인 UI =========================
 class MainWindow(QWidget):
     def __init__(self):
@@ -343,6 +365,9 @@ class MainWindow(QWidget):
         self.recorder = None
         self.stt_worker = None
         self.stt_loader = None
+        self.llm_parser = None  # 처음 필요할 때 만든다 (키가 없으면 None 유지)
+        self.llm_worker = None
+        self._llm_warned = False
         self.tts = tts.Speaker()  # 음성 응답 (말하는 동안에도 GUI는 멈추지 않음)
 
         # --- 손가락으로 가리켜 집기 (7단계) ---
@@ -1322,6 +1347,11 @@ class MainWindow(QWidget):
         self.lbl_heard.setText(f"인식 ({source}): {text}")
         self.log(f"[{source}] {text}")
 
+        if self.llm_worker is not None:
+            self.log("LLM 해석 중이라 새 문장은 받지 않음")
+            self.speak("이전 말을 해석하는 중입니다. 잠시만 기다려 주세요.")
+            return
+
         # 0) 승인 후 손이 빠지길 기다리는 중: 취소만 받는다 (새 계획으로 바꿔치기 방지)
         if self.exec_wait is not None:
             if is_cancel(text):
@@ -1359,9 +1389,30 @@ class MainWindow(QWidget):
             return
 
         # 3) 새 명령 해석
+        #    llm_first(기본): LLM이 먼저. 인터넷·키가 없거나 호출이 실패하면 규칙 파서로 대신
+        #    rules_first: 규칙 파서가 먼저, 못 알아들은 문장만 LLM
+        if config.INTENT_ORDER == "llm_first" and self._start_llm_parse(text, source):
+            return
+        self._parse_with_rules(text, source, llm_tried=config.INTENT_ORDER == "llm_first")
+
+    def _parse_with_rules(self, text, source, llm_tried=False):
+        """규칙 파서(intent.py). 규칙이 틀리게 읽는 문장(needs_llm)은 LLM 없이는 거부."""
+        if needs_llm(text):
+            if not llm_tried and self._start_llm_parse(text, source):
+                return
+            # 규칙으로 해석하면 반대 막대·엉뚱한 칸이 나오는 문장 → 실행하지 않는다
+            self.lbl_intent.setText(
+                "해석 거부: 이 표현은 LLM 없이 해석하지 않음 (말고/에서/4번 칸 등)"
+            )
+            self.log("해석 거부: 규칙이 틀리기 쉬운 문장인데 LLM을 쓸 수 없음")
+            self.speak("원하는 막대와 칸만 짧게 말씀해 주세요.")
+            self.update_buttons()
+            return
         res = parse(text)
-        self.plan = None
         if res.error:
+            if not llm_tried and self._start_llm_parse(text, source):
+                return
+            self.plan = None
             self.lbl_intent.setText(f"해석 실패: {res.error}")
             self.lbl_plan.setText("계획: -")
             self.log(f"해석 실패: {res.error}")
@@ -1369,10 +1420,93 @@ class MainWindow(QWidget):
             self.set_task_state(STATE_IDLE)
             self.update_buttons()
             return
-        intent = res.intent
-        self.lbl_intent.setText(f"해석: {intent.describe()}")
-        self.log(f"해석: {intent.describe()}")
+        self.plan = None
+        self.lbl_intent.setText(f"해석: {res.intent.describe()}")
+        self.log(f"해석: {res.intent.describe()}")
+        self._handle_intent(res.intent, source)
 
+    # ---------------- LLM 해석 (8단계) ----------------
+    def _start_llm_parse(self, text, source):
+        """LLM 해석을 시작했으면 True. 꺼져 있거나 키가 없으면 False (규칙 파서로 처리)."""
+        if not config.LLM_INTENT:
+            return False
+        if self.llm_parser is None:
+            ok, msg = cloud.api_ready()
+            if not ok:
+                if not self._llm_warned:
+                    self._llm_warned = True
+                    self.log(f"[LLM] 해석 꺼짐: {msg}")
+                return False
+            try:
+                self.llm_parser = cloud.LlmIntentParser()
+            except Exception as e:
+                self.log(f"[LLM] 준비 실패: {e}")
+                return False
+        self.lbl_intent.setText("해석: LLM에 물어보는 중...")
+        self.log("[LLM] 해석 요청")
+        self.set_task_state(STATE_THINK)
+        w = LlmParseWorker(self.llm_parser, text, source, self)
+        w.done.connect(self.on_llm_result)
+        w.finished.connect(w.deleteLater)
+        self.llm_worker = w
+        w.start()
+        self.update_buttons()
+        return True
+
+    def on_llm_result(self, res):
+        self.llm_worker = None
+        self.set_task_state(self._rest_state())
+        action, intent = res.get("action"), res.get("intent")
+        reason = res.get("reason") or ""
+        self.log(
+            f"[LLM] {action} ({res.get('seconds', 0):.2f}s) {reason}"
+            + (f" / {res['error']}" if res.get("error") else "")
+        )
+        # 해석하는 동안 상황이 바뀌었으면 버린다 (로봇이 움직이기 시작했거나 손 대기 중)
+        if self.busy or self.seq is not None or self.exec_wait is not None:
+            self.log("[LLM] 그사이 로봇 상태가 바뀌어 결과를 버림")
+            self.update_buttons()
+            return
+        if res.get("failed"):  # 인터넷·키 문제 → 규칙 파서로 대신 (위험 문장은 거기서 거부)
+            self.log("[LLM] 호출 실패 → 규칙 파서로 대신")
+            self._parse_with_rules(res.get("text", ""), res.get("source", ""), llm_tried=True)
+            return
+        # 승인 대기 중에 대상 없는 PICK("네 그렇게 놔 줘")은 승인인지 새 명령인지 애매
+        #  → 지금 계획을 지우지 않고 네/아니오를 다시 묻는다
+        if (
+            self.plan is not None
+            and intent is not None
+            and intent.action == "PICK"
+            and intent.target == ("only", None)
+        ):
+            self.lbl_intent.setText("해석(LLM): 승인인지 새 명령인지 애매 → 네/아니오로 대답")
+            self.speak("실행할까요? 네 또는 아니오로 대답해 주세요.")
+            self.update_buttons()
+            return
+        if action == "CONFIRM":
+            if self.plan is not None:
+                self.execute_plan()
+            else:
+                self.lbl_intent.setText("해석(LLM): 승인할 계획이 없음")
+                self.speak("승인할 계획이 없습니다.")
+        elif action == "CANCEL":
+            self.cancel_plan()
+        elif intent is not None:
+            self.plan = None
+            self.lbl_intent.setText(f"해석(LLM): {intent.describe()}")
+            self.log(f"해석(LLM): {intent.describe()}")
+            self._handle_intent(intent, f"{res.get('source', '')}/LLM")
+        else:
+            # 못 알아들어도 승인 대기 중인 계획은 그대로 둔다
+            msg = res.get("error") or "해석 불가"
+            self.lbl_intent.setText(f"해석 실패 (LLM): {msg}")
+            self.speak("이해하지 못했습니다. 다시 말씀해 주세요.")
+            if self.plan is None:
+                self.set_task_state(STATE_IDLE)
+        self.update_buttons()
+
+    def _handle_intent(self, intent, source):
+        """해석된 명령(규칙 또는 LLM) → 홈 이동 또는 스냅샷 확인 후 계획·승인."""
         if intent.action == "HOME":  # 홈 이동은 위험이 적어 승인 없이 바로 실행
             self.lbl_plan.setText("계획: 홈으로 이동 (바로 실행)")
             self.speak("홈으로 이동합니다.")
@@ -1945,6 +2079,8 @@ class MainWindow(QWidget):
         self.set_task_state(self._rest_state())
         if res.get("error"):
             self.log(f"[STT] 인식 오류: {res['error']}")
+        if res.get("cloud_error"):
+            self.log(f"[STT] 클라우드 실패 → 로컬로 대신: {res['cloud_error']}")
         text = res.get("text", "")
         if not text:
             self.lbl_heard.setText("인식: (알아듣지 못함) → 다시 말해 주세요")
@@ -1955,6 +2091,7 @@ class MainWindow(QWidget):
         extra = ""
         if res.get("engine") == "hybrid" and res.get("mode") != "whisper":
             extra = f" / whisper '{res.get('whisper_text', '')}'"
+
         self.log(f"[STT] '{text}' ({res.get('mode')}, 인식 {res.get('seconds', 0):.2f}s){extra}")
         self.handle_text_command(text, f"음성/{res.get('mode')}")
         self.update_buttons()

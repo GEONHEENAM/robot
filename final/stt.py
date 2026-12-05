@@ -1,7 +1,8 @@
 """
-음성 인식 (6단계): 누르고 말하기 + 인식 엔진 3가지 (config.STT_ENGINE)
+음성 인식 (6단계): 누르고 말하기 + 인식 엔진 (config.STT_ENGINE)
 
 엔진
+  "cloud"    OpenAI 음성 인식 (cloud.py). 인터넷·API 키 필요. 실패하면 CLOUD_FALLBACK_ENGINE
   "vosk"     Vosk 한국어 소형 모델. 빠르다. 명령 문장 목록(문법)으로 제한해서 인식
   "whisper"  faster-whisper (기본 base). 들은 대로 받아 적는다. 표현이 자유롭지만 느리다
   "hybrid"   (기본) 승인 대기 중의 짧은 대답(네/실행/취소)은 Vosk 문법으로,
@@ -30,7 +31,7 @@ Whisper 주의
   python stt.py                         # Enter로 녹음 시작/끝 → 인식 결과·해석·시간 (q = 종료)
   python stt.py --engine whisper        # 엔진 골라서
   python stt.py --test 3                # 인식률 테스트 (현재 엔진) → logs/stt_test_*.csv
-  python stt.py --compare 3             # 같은 녹음으로 vosk / whisper / hybrid 비교
+  python stt.py --compare 3             # 같은 녹음으로 vosk / whisper / hybrid / cloud 비교
                                         #   → logs/stt_compare_*/ (wav + manifest + 결과 csv)
   python stt.py --eval logs/stt_compare_20261205_150000   # 저장된 녹음으로 다시 비교
   python stt.py --wav a.wav             # 녹음 파일(16kHz 모노 권장)로 인식
@@ -101,6 +102,16 @@ def check_available(engine=None):
     engine = engine or config.STT_ENGINE
     if sd is None:
         return False, "sounddevice 사용 불가 → pip install sounddevice (마이크 라이브러리)"
+    if engine == "cloud":
+        import cloud
+
+        ok, msg = cloud.api_ready()
+        lok, lmsg = check_available(config.CLOUD_FALLBACK_ENGINE)
+        if ok:
+            return True, "사용 가능" if lok else f"사용 가능 (로컬 대체 없음: {lmsg})"
+        if lok:
+            return True, f"클라우드 못 씀 → 로컬만 ({msg})"
+        return False, f"{msg} / {lmsg}"
     if engine == "whisper":
         return _whisper_ready()
     if vosk is None:
@@ -425,6 +436,22 @@ def load_recognizer(engine=None):
     from intent import confirm_phrases, grammar_phrases
 
     engine = engine or config.STT_ENGINE
+    if engine == "cloud":
+        import cloud
+
+        try:
+            local = load_recognizer(config.CLOUD_FALLBACK_ENGINE)
+        except Exception as e:
+            local = None
+            local_err = f"로컬 대체 인식기 못 씀: {e}"
+        else:
+            local_err = ""
+        r = cloud.CloudRecognizer(fallback=local)
+        notes = [n for n in (r.note, getattr(local, "note", ""), local_err) if n]
+        r.note = " / ".join(notes)
+        if r.client is None and local is None:
+            raise RuntimeError(r.note)
+        return r
     if engine == "whisper":
         return WhisperRecognizer()
     v = SpeechRecognizer(phrases=grammar_phrases(), confirm=confirm_phrases())
@@ -596,14 +623,38 @@ def run_test(r, repeat):
 
 
 def _compare_engines():
-    """비교용 엔진 3개 (Vosk와 Whisper가 모두 있어야 함)."""
+    """비교할 수 있는 엔진을 모두 (vosk, whisper, hybrid, cloud 중 준비된 것)."""
     from intent import confirm_phrases, grammar_phrases
 
-    v = SpeechRecognizer(phrases=grammar_phrases(), confirm=confirm_phrases())
-    w = WhisperRecognizer()
-    for r in (v, w):
+    engines = {}
+    v = w = None
+    try:
+        v = SpeechRecognizer(phrases=grammar_phrases(), confirm=confirm_phrases())
+        engines["vosk"] = v
+    except Exception as e:
+        print("  vosk 빠짐:", e)
+    try:
+        w = WhisperRecognizer()
+        engines["whisper"] = w
+    except Exception as e:
+        print("  whisper 빠짐:", e)
+    if v is not None and w is not None:
+        engines["hybrid"] = HybridRecognizer(v, w)
+    try:
+        import cloud
+
+        c = cloud.CloudRecognizer(fallback=None)
+        if c.client is not None:
+            engines["cloud"] = c
+        else:
+            print("  cloud 빠짐:", c.note)
+    except Exception as e:
+        print("  cloud 빠짐:", e)
+    for r in engines.values():
         _print_loaded(r)
-    return {"vosk": v, "whisper": w, "hybrid": HybridRecognizer(v, w)}
+    if not engines:
+        raise SystemExit("비교할 엔진이 없음")
+    return engines
 
 
 def _evaluate(engines, items):
@@ -675,11 +726,13 @@ def write_wav(path, audio):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="음성 인식 테스트 (Vosk / Whisper / hybrid)")
+    ap = argparse.ArgumentParser(description="음성 인식 테스트 (cloud / Vosk / Whisper / hybrid)")
     ap.add_argument("--devices", action="store_true", help="마이크 목록 출력")
-    ap.add_argument("--engine", default=config.STT_ENGINE, choices=["vosk", "whisper", "hybrid"])
+    ap.add_argument(
+        "--engine", default=config.STT_ENGINE, choices=["cloud", "vosk", "whisper", "hybrid"]
+    )
     ap.add_argument("--test", type=int, default=0, help="인식률 테스트 반복 횟수 (현재 엔진)")
-    ap.add_argument("--compare", type=int, default=0, help="세 엔진 비교 테스트 반복 횟수")
+    ap.add_argument("--compare", type=int, default=0, help="준비된 엔진 모두 비교 (반복 횟수)")
     ap.add_argument("--eval", default=None, help="저장된 비교 폴더로 다시 비교")
     ap.add_argument("--download-whisper", action="store_true", help="Whisper 모델 받기")
     ap.add_argument("--wav", default=None)
@@ -701,7 +754,7 @@ def main(argv=None):
         return
 
     if not a.wav:
-        ok, msg = check_available("hybrid" if a.compare else a.engine)
+        ok, msg = (sd is not None, "sounddevice 미설치") if a.compare else check_available(a.engine)
         if not ok:
             raise SystemExit(f"STT 사용 불가: {msg}")
     if a.compare:
