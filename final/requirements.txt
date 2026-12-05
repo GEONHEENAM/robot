@@ -1,8 +1,10 @@
-# 저장소 공통 패키지 (PyQt6, opencv-contrib-python, numpy, pymodbus, mediapipe)
-# ※ opencv-contrib-python과 opencv-python을 같이 설치하면 충돌하므로 opencv-python은 넣지 않는다
+# Keep this file ASCII only: pip on Korean Windows reads it as cp949 and fails on UTF-8 Korean.
+# Shared packages (PyQt6, opencv-contrib-python, numpy, pymodbus, mediapipe).
+# Do NOT add opencv-python: it conflicts with opencv-contrib-python.
 -r ../requirements.txt
-# 최종 프로젝트 6단계 (음성 인식)
+# Step 6: speech recognition (Vosk = fast, grammar / faster-whisper = free speech)
 vosk
 sounddevice
-# 음성 응답 (tts.py) - 없으면 PowerShell로 대신 말함
+faster-whisper>=1.0
+# TTS (tts.py). Without it, PowerShell is used instead.
 pywin32; sys_platform == "win32"

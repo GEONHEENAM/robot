@@ -78,7 +78,16 @@ LEFT_IS_POSITIVE_X = True
 # ============================================================
 VOSK_MODEL_DIR = BASE_DIR / "models" / "vosk-model-small-ko-0.22"
 STT_DEVICE = None  # 마이크 장치 번호 (None = 윈도우 기본 마이크). 목록: python stt.py --devices
-STT_MODE = "grammar_then_free"  # "grammar_then_free" | "free" | "grammar"
+STT_MODE = "grammar_then_free"  # Vosk 방식: "grammar_then_free" | "free" | "grammar"
+# 인식 엔진: "vosk" | "whisper" | "hybrid"(승인어=Vosk, 명령=Whisper. Whisper가 없으면 Vosk만)
+STT_ENGINE = "hybrid"
+WHISPER_MODEL_SIZE = "base"  # tiny < base < small (클수록 정확하지만 느림)
+WHISPER_MODEL_DIR = BASE_DIR / "models" / f"faster-whisper-{WHISPER_MODEL_SIZE}"
+WHISPER_COMPUTE_TYPE = "int8"  # CPU에서 가장 가볍게
+WHISPER_CPU_THREADS = 0  # 0 = 자동
+WHISPER_BEAM_SIZE = 3  # 클수록 약간 정확, 느림 (1~5)
+# 이 단어들 쪽으로 인식이 기울게 하는 힌트
+WHISPER_HOTWORDS = "막대 집어 잡아 옮겨 놔 정렬 왼쪽 가운데 오른쪽 긴 짧은 번째 칸 홈 실행 취소"
 STT_MAX_SECONDS = 8.0  # 누르고 있어도 이 시간이 지나면 녹음 종료
 STT_MIN_SECONDS = 0.4  # 이보다 짧은 녹음은 무시 (버튼 실수)
 

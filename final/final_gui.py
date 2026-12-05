@@ -7,7 +7,8 @@
   - 로봇 TCP 클라이언트 (퀴즈3과 동일: DRL이 서버, 포트 9000)
   - Modbus TCP 클라이언트 (선택: 퀴즈3 server.py에 작업 횟수 기록)
   - 음성/텍스트 명령 (5~6단계): 문장 → 의도(intent.py) → 실행 계획(planner.py) → 승인 → 실행
-    Space를 누르고 있는 동안 녹음 → 떼면 Vosk 인식(stt.py). 텍스트 입력란도 같은 경로.
+    Space를 누르고 있는 동안 녹음 → 떼면 인식(stt.py, config.STT_ENGINE). 텍스트 입력란도 같은 경로.
+    hybrid: 승인 대기 중의 짧은 대답은 Vosk 문법, 명령 문장은 Whisper.
     정렬은 PICK을 여러 번 보내며, 매번 새 스냅샷에서 다음 막대를 다시 찾는다.
   - 음성 응답 (tts.py): 계획을 말로 되묻고 결과를 알려준다. [음성 응답] 체크박스로 끄기.
   - 검출 방식 (카메라 설정 탭): HSV 색 / 배경 차이 + 윤곽선.
@@ -272,14 +273,17 @@ class CameraWorker(QThread):
 
 # ========================= STT 스레드 =========================
 class SttLoadWorker(QThread):
-    """Vosk 모델 로드는 몇 초 걸리므로 시작할 때 백그라운드에서 한 번만."""
+    """모델 로드는 몇 초 걸리므로 시작할 때 백그라운드에서 한 번만."""
 
     loaded = pyqtSignal(object, str)  # recognizer 또는 None, 메시지
 
     def run(self):
         try:
             r = stt.load_recognizer()
-            self.loaded.emit(r, f"STT 준비됨 (모델 로드 {r.load_seconds:.1f}s, {r.mode})")
+            msg = f"STT 준비됨 ({r.engine}: {r.mode}, 모델 로드 {r.load_seconds:.1f}s)"
+            if getattr(r, "note", ""):
+                msg += f"\n참고: {r.note}"
+            self.loaded.emit(r, msg)
         except Exception as e:
             self.loaded.emit(None, f"STT 로드 실패: {e}")
 
@@ -287,14 +291,15 @@ class SttLoadWorker(QThread):
 class SttRecognizeWorker(QThread):
     done = pyqtSignal(dict)
 
-    def __init__(self, recognizer, audio, parent=None):
+    def __init__(self, recognizer, audio, expect="command", parent=None):
         super().__init__(parent)
         self.recognizer = recognizer
         self.audio = audio
+        self.expect = expect  # "confirm" = 승인 대기 중 (네/실행/취소), "command" = 명령
 
     def run(self):
         try:
-            self.done.emit(self.recognizer.recognize(self.audio))
+            self.done.emit(self.recognizer.recognize(self.audio, expect=self.expect))
         except Exception as e:
             self.done.emit({"text": "", "error": str(e)})
 
@@ -1882,9 +1887,12 @@ class MainWindow(QWidget):
 
     def on_stt_loaded(self, recognizer, msg):
         self.recognizer = recognizer
-        self.stt_status.setText("STT 준비됨" if recognizer else "STT 로드 실패")
+        self.stt_status.setText(
+            f"STT 준비됨 ({recognizer.engine})" if recognizer else "STT 로드 실패"
+        )
         self.stt_status.setToolTip(msg)
-        self.log(f"[STT] {msg}")
+        for line in msg.splitlines():
+            self.log(f"[STT] {line}")
         self.update_buttons()
 
     def start_listening(self):
@@ -1923,7 +1931,9 @@ class MainWindow(QWidget):
             self.update_buttons()
             return
         self.set_task_state(STATE_THINK)
-        w = SttRecognizeWorker(self.recognizer, audio, self)
+        # 승인 대기 중이면 짧은 대답(네/실행/취소)을 먼저 기대한다
+        expect = "confirm" if (self.plan is not None or self.exec_wait is not None) else "command"
+        w = SttRecognizeWorker(self.recognizer, audio, expect, self)
         w.done.connect(self.on_stt_result)
         w.finished.connect(w.deleteLater)
         self.stt_worker = w
@@ -1942,7 +1952,10 @@ class MainWindow(QWidget):
             self.speak("잘 못 들었습니다. 다시 말씀해 주세요.")
             self.update_buttons()
             return
-        self.log(f"[STT] '{text}' ({res.get('mode')}, 인식 {res.get('seconds', 0):.2f}s)")
+        extra = ""
+        if res.get("engine") == "hybrid" and res.get("mode") != "whisper":
+            extra = f" / whisper '{res.get('whisper_text', '')}'"
+        self.log(f"[STT] '{text}' ({res.get('mode')}, 인식 {res.get('seconds', 0):.2f}s){extra}")
         self.handle_text_command(text, f"음성/{res.get('mode')}")
         self.update_buttons()
 
