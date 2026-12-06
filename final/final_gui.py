@@ -40,6 +40,7 @@
 
 import csv
 import datetime
+import math
 import sys
 import time
 
@@ -49,9 +50,11 @@ import cv2
 import pointing
 import stt
 import tts
+from calibrate import archive_calibration
+from calibration_dialog import BlockMeasurementDialog, CalibrationDialog
 from intent import is_cancel, is_confirm, needs_llm, parse
 from planner import Plan, Step, make_plan, rematch
-from PyQt6.QtCore import QEvent, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QRect, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QFont, QImage, QPixmap
 from PyQt6.QtNetwork import QAbstractSocket, QTcpSocket
 from PyQt6.QtWidgets import (
@@ -68,23 +71,29 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QRubberBand,
     QSizePolicy,
     QSpinBox,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
+from ui_layout import fit_to_screen, scrollable
 
 from vision import (
     StickDetector,
     Undistorter,
     VisionParams,
     draw_detections,
+    in_pick_zone,
     load_mapper,
+    mean_hue,
     open_camera,
 )
 
@@ -122,7 +131,7 @@ SNAP_SETTLE_S = 0.5  # AT_HOME 후 이만큼 지난 프레임으로 스냅샷 (�
 SNAP_PENDING_TIMEOUT_S = 120
 
 SORT_TASK_NO = 4  # 정렬 전체가 끝나면 Modbus 작업4 횟수 +1
-SNAP_MAX_AGE_S = 30  # 명령을 받았을 때 이보다 오래된 스냅샷이면 HOME 후 새로 찍는다
+PICK_RETRY_SHIFT_MM = 6.5
 
 STATE_IDLE, STATE_BUSY, STATE_DONE, STATE_ERROR = 0, 1, 2, 3
 STATE_LISTEN, STATE_THINK, STATE_CONFIRM = 4, 5, 6
@@ -146,6 +155,22 @@ STATE_COLOR = {
 }
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def pick_contact_base_xy(before, after, pose_zyz):
+    """툴의 힘·토크 변화로부터 베이스 XY에서 본 접촉 방향을 근사한다."""
+    fx, fy, fz, mx, my, mz = (end - start for start, end in zip(before, after, strict=True))
+    # F×M은 힘의 작용선에 있는 TCP 최근접점의 방향을 준다.
+    x, y, z = fy * mz - fz * my, fz * mx - fx * mz, fx * my - fy * mx
+    a, b, c = map(math.radians, pose_zyz)
+    # get_current_posx(DR_BASE)의 기본 자세 표현은 ZYZ 오일러 각이다.
+    x, y = math.cos(c) * x - math.sin(c) * y, math.sin(c) * x + math.cos(c) * y
+    x = math.cos(b) * x + math.sin(b) * z
+    x, y = math.cos(a) * x - math.sin(a) * y, math.sin(a) * x + math.cos(a) * y
+    norm = math.hypot(x, y)
+    if math.isfinite(norm) and norm > 0:
+        return x / norm, y / norm
+    return None
 
 
 def mb_call(fn, *args, **kw):
@@ -305,7 +330,6 @@ class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("협동로봇 비전·음성 집기 UI")
-        self.resize(1500, 950)
 
         # --- 통신 상태 (퀴즈3과 동일) ---
         self.mb = None
@@ -330,11 +354,12 @@ class MainWindow(QWidget):
         self.robot_at_home = False  # AT_HOME 이후 다른 동작 명령을 보내지 않았으면 True
         self.pending_snap = False  # AT_HOME 뒤 자동 스냅샷 예약
         self.pending_since = 0.0
+        self.pending_wait_home = True
 
         # --- 음성/텍스트 명령 (5~6단계) ---
         self.pending_intent = None  # 새 스냅샷을 기다리는 의도
         self.plan = None  # 승인 대기 중인 실행 계획
-        self.seq = None  # 실행 중인 계획 {plan, i, sent_t0, last_ok, abort}
+        self.seq = None  # 실행 중인 집기 또는 정렬 계획
         self.recognizer = None
         self.recorder = None
         self.stt_worker = None
@@ -367,6 +392,7 @@ class MainWindow(QWidget):
         self.prev_xyz = self.prev_joint = None
 
         self._build_ui()
+        fit_to_screen(self, 1380, 880)
         self._connect_signals()
 
         self.poll_timer = QTimer(self)
@@ -385,6 +411,7 @@ class MainWindow(QWidget):
         self.log(f"[TTS] {self.tts.message or self.tts.backend}")
 
         QApplication.instance().installEventFilter(self)  # Space 누르고 말하기
+        self.refresh_stt_inputs()
         self.start_stt_loading()
 
     # =====================================================================
@@ -396,9 +423,12 @@ class MainWindow(QWidget):
         cv = QVBoxLayout(cam_box)
         self.view = QLabel("카메라 정지")
         self.view.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.view.setMinimumSize(800, 450)
+        self.view.setMinimumSize(160, 100)
         self.view.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.view.setStyleSheet("background:#111; color:#aaa; font-size:16px;")
+        self.hsv_band = QRubberBand(QRubberBand.Shape.Rectangle, self.view)
+        self.hsv_band.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.hsv_start = None
 
         cbar = QHBoxLayout()
         self.cam_index = QSpinBox()
@@ -422,10 +452,10 @@ class MainWindow(QWidget):
             cbar.addWidget(w)
         cbar.addStretch()
         cbar.addWidget(self.fps_label)
-        cbar.addSpacing(12)
-        cbar.addWidget(self.calib_label)
+        self.calib_label.setWordWrap(True)
         cv.addWidget(self.view, 1)
         cv.addLayout(cbar)
+        cv.addWidget(self.calib_label)
 
         # ---------------- 오른쪽 1: 통신 연결 ----------------
         conn = QGroupBox("통신 연결")
@@ -519,6 +549,15 @@ class MainWindow(QWidget):
         self.point_status.setWordWrap(True)
         vg.addWidget(self.point_chk, 7, 0, 1, 2)
         vg.addWidget(self.point_status, 7, 2, 1, 2)
+        self.stt_device_combo = QComboBox()
+        self.stt_device_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.stt_device_combo.setMinimumContentsLength(18)
+        self.stt_device_refresh = QPushButton("새로고침")
+        vg.addWidget(QLabel("STT 마이크"), 8, 0)
+        vg.addWidget(self.stt_device_combo, 8, 1, 1, 2)
+        vg.addWidget(self.stt_device_refresh, 8, 3)
 
         # ---------------- 오른쪽 4: 검출 목록 ----------------
         det_box = QGroupBox("검출 목록 (스냅샷 기준)")
@@ -532,17 +571,14 @@ class MainWindow(QWidget):
         self.snap_btn.setToolTip(
             "현재 프레임의 검출 결과를 바로 고정한다. 로봇이 시야를 가리지 않을 때만"
         )
-        self.auto_snap_chk = QCheckBox("PICK 후 자동 스냅샷")
-        self.auto_snap_chk.setChecked(True)
         self.snap_info = QLabel("스냅샷 없음")
         dh.addWidget(self.btn_home_snap)
         dh.addWidget(self.snap_btn)
-        dh.addWidget(self.auto_snap_chk)
         dv.addLayout(dh)
         dv.addWidget(self.snap_info)
         self.det_table = QTableWidget(0, 6)
         self.det_table.setHorizontalHeaderLabels(
-            ["#", "X (mm)", "Y (mm)", "각도 (°)", "길이 (mm)", "집기 영역"]
+            ["#", "X (mm)", "Y (mm)", "각도 (°)", "길이 × 폭 (mm)", "집기 영역"]
         )
         self.det_table.verticalHeader().setVisible(False)
         self.det_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -591,7 +627,7 @@ class MainWindow(QWidget):
         )
         ph.addWidget(tcp_box, 3)
         ph.addWidget(jnt_box, 6)
-        tabs.addTab(pos_w, "로봇 위치")
+        tabs.addTab(scrollable(pos_w), "로봇 위치")
 
         # 명령 이력
         hist_w = QWidget()
@@ -626,7 +662,7 @@ class MainWindow(QWidget):
         tabs.addTab(self.reg_table, "레지스터 (선택)")
 
         # 카메라 설정 (검출 파라미터)
-        tabs.addTab(self._build_param_tab(), "카메라 설정")
+        tabs.addTab(scrollable(self._build_param_tab()), "카메라 설정")
 
         # 작업 로그 (퀴즈3)
         log_w = QWidget()
@@ -640,12 +676,18 @@ class MainWindow(QWidget):
         self.tabs = tabs
 
         # ---------------- 전체 배치 ----------------
-        top = QHBoxLayout()
-        top.addWidget(cam_box, 3)
-        top.addWidget(right, 2)
+        top = QSplitter(Qt.Orientation.Horizontal)
+        top.setChildrenCollapsible(False)
+        top.addWidget(cam_box)
+        top.addWidget(scrollable(right))
+        top.setSizes([700, 520])
+        panels = QSplitter(Qt.Orientation.Vertical)
+        panels.setChildrenCollapsible(False)
+        panels.addWidget(top)
+        panels.addWidget(tabs)
+        panels.setSizes([520, 240])
         root = QVBoxLayout(self)
-        root.addLayout(top, 7)
-        root.addWidget(tabs, 3)
+        root.addWidget(panels)
 
     def _build_param_tab(self):
         w = QWidget()
@@ -672,10 +714,15 @@ class MainWindow(QWidget):
         self.aspect_spin.setRange(1.0, 20.0)
         self.aspect_spin.setSingleStep(0.1)
         self.aspect_spin.setValue(float(self.params.min_aspect))
+        self.aspect_spin.setToolTip(
+            "보정이 적용된 20×20 mm 윗면에는 이 가로세로비 하한을 적용하지 않습니다."
+        )
         self.invert_chk = QCheckBox("마스크 반전")
         self.invert_chk.setChecked(bool(self.params.invert))
         self.btn_param_save = QPushButton("파라미터 저장")
         self.btn_param_default = QPushButton("기본값")
+        self.btn_hsv_pick = QPushButton("영역에서 HSV 추출 (±20)")
+        self.btn_hsv_pick.setCheckable(True)
         g.addWidget(QLabel("최소 가로세로비"), 2, 0)
         g.addWidget(self.aspect_spin, 2, 1)
         g.addWidget(self.invert_chk, 2, 2, 1, 2)
@@ -688,7 +735,19 @@ class MainWindow(QWidget):
         )
         note.setStyleSheet("color:#555;")
         g.addWidget(note, 3, 0, 1, 8)
-        g.setRowStretch(4, 1)
+        g.addWidget(self.btn_hsv_pick, 4, 0, 1, 3)
+        self.hsv_hint = QLabel("버튼을 누른 뒤 카메라 화면에서 막대 안쪽을 드래그하세요.")
+        g.addWidget(self.hsv_hint, 4, 3, 1, 5)
+        self.btn_calibration = QPushButton("좌표 캘리브레이션 (로봇 없이)")
+        g.addWidget(self.btn_calibration, 5, 0, 1, 3)
+        self.btn_discard_calibration = QPushButton("좌표 캘리브레이션 폐기")
+        g.addWidget(self.btn_discard_calibration, 5, 3, 1, 3)
+        self.btn_block_measurement = QPushButton(BlockMeasurementDialog.TITLE)
+        g.addWidget(self.btn_block_measurement, 5, 6, 1, 2)
+        self.raw_box_chk = QCheckBox("원본 검출 사각형 비교")
+        self.raw_box_chk.setToolTip("노란 윤곽은 규격을 적용하기 전의 검출 사각형입니다.")
+        g.addWidget(self.raw_box_chk, 6, 0, 1, 4)
+        g.setRowStretch(7, 1)
         return w
 
     # ---- 퀴즈3의 위치 테이블 그대로 ----
@@ -772,9 +831,15 @@ class MainWindow(QWidget):
         self.invert_chk.toggled.connect(self.on_params_changed)
         self.btn_param_save.clicked.connect(self.save_params)
         self.btn_param_default.clicked.connect(self.reset_params)
+        self.btn_hsv_pick.toggled.connect(self.toggle_hsv_pick)
+        self.btn_calibration.clicked.connect(self.open_calibration)
+        self.btn_discard_calibration.clicked.connect(self.discard_calibration)
+        self.btn_block_measurement.clicked.connect(self.open_block_measurement)
 
         self.btn_listen.pressed.connect(self.start_listening)
         self.btn_listen.released.connect(self.stop_listening)
+        self.stt_device_refresh.clicked.connect(self.refresh_stt_inputs)
+        self.stt_device_combo.currentIndexChanged.connect(self.update_stt_input_status)
         self.text_cmd.returnPressed.connect(self.on_text_command)
         self.btn_text_cmd.clicked.connect(self.on_text_command)
         self.btn_confirm.clicked.connect(self.execute_plan)
@@ -827,17 +892,23 @@ class MainWindow(QWidget):
         )
         for b in (self.btn_home, self.btn_task1, self.btn_task2):
             b.setEnabled(can_cmd)
-        self.btn_pick.setEnabled(can_cmd and self.selected is not None)
+        self.btn_pick.setEnabled(
+            can_cmd and self.cam_worker is not None and self.selected is not None
+        )
         self.snap_btn.setEnabled(self.cam_worker is not None)
         self.btn_home_snap.setEnabled(can_cmd and self.cam_worker is not None)
 
         listening = self.recorder is not None and self.recorder.recording
         stt_free = self.stt_worker is None
+        ufo_selected = self.stt_device_combo.currentData() is not None
         self.btn_listen.setEnabled(
             self.recognizer is not None
+            and ufo_selected
             and stt_free
             and (listening or (not self.busy and self.seq is None) or self.plan is not None)
         )
+        self.stt_device_combo.setEnabled(ufo_selected and not listening)
+        self.stt_device_refresh.setEnabled(not listening)
         self.btn_text_cmd.setEnabled(stt_free)
         self.text_cmd.setEnabled(stt_free)
         self.btn_confirm.setEnabled(self.plan is not None and can_cmd and self.exec_wait is None)
@@ -876,11 +947,19 @@ class MainWindow(QWidget):
         if self.cam_worker is not None:
             self.cam_worker.deleteLater()
         self.cam_worker = None
+        self.btn_hsv_pick.setChecked(False)
+        self._last_frame = None
         self.live_sticks = []
         self.hand = None
         self.pointer.reset()
         if self.exec_wait is not None:  # 손이 빠졌는지 볼 수 없으니 출발하지 않는다
             self._abort_exec_wait("카메라가 꺼져 손이 빠졌는지 확인할 수 없음")
+        if self.seq is not None and "awaiting_pick_check" in self.seq:
+            self._end_seq(False, "카메라가 꺼져 집기 결과를 확인할 수 없음")
+        if self.pending_intent is not None:
+            self.pending_intent = None
+            self.pending_snap = False
+            self.lbl_plan.setText("계획 불가: 카메라가 꺼져 있음")
         self.view.clear()
         self.view.setText("카메라 정지")
         self.cam_btn.setText("카메라 시작")
@@ -891,6 +970,7 @@ class MainWindow(QWidget):
 
     def on_mapper(self, mapper):
         self.mapper = mapper
+        self.calib_label.setToolTip(mapper.source if mapper is not None else "")
         if mapper is None:
             self.calib_label.setText("좌표 변환 없음 (캘리브레이션 필요)")
             self.calib_label.setStyleSheet("color:#dc2626; font-weight:bold;")
@@ -908,24 +988,21 @@ class MainWindow(QWidget):
         if self.point_on and hand is not None:
             self.on_hand(hand, ts)
 
-        # 예약된 자동 스냅샷: AT_HOME을 받고 SNAP_SETTLE_S가 지난 뒤 들어온 프레임으로 찍는다
+        # 요청 이후 들어온 프레임 중 로봇과 손이 시야를 가리지 않는 프레임으로 찍는다.
         hand_blocks = self.point_on and self.hand_present  # 손이 막대를 가린 프레임은 쓰지 않음
         if self.pending_snap:
-            if (
-                self.at_home_ts >= self.pending_since
-                and ts >= self.at_home_ts + SNAP_SETTLE_S
-                and not hand_blocks
-            ):
+            if self._snapshot_frame_ready(ts) and not hand_blocks:
                 self.pending_snap = False
                 self.take_snapshot(auto=True)
             elif time.time() - self.pending_since > SNAP_PENDING_TIMEOUT_S:
                 self.pending_snap = False
-                self.log("자동 스냅샷 취소 (AT_HOME을 받지 못함)")
+                self.log("자동 스냅샷 취소 (새 영상을 받지 못함)")
                 if self.seq is not None:
                     self._end_seq(False, "PICK 후 새 스냅샷을 찍지 못함")
                 if self.pending_intent is not None:
                     self.pending_intent = None
                     self.lbl_plan.setText("계획: 스냅샷을 찍지 못해 취소")
+                    self.update_buttons()
 
         base = mask if self.view_mode.currentIndex() == 1 else frame
         info = [
@@ -956,7 +1033,13 @@ class MainWindow(QWidget):
         else:
             shown = sticks
         img = draw_detections(
-            base, shown, self.mapper, target=self.selected, info_lines=info, targets=targets
+            base,
+            shown,
+            self.mapper,
+            target=self.selected,
+            info_lines=info,
+            targets=targets,
+            show_raw_box=self.raw_box_chk.isChecked(),
         )
         if self.point_on and self.hand is not None:
             conns = self.cam_worker.hand_connections if self.cam_worker else []
@@ -969,7 +1052,7 @@ class MainWindow(QWidget):
         h, w = rgb.shape[:2]
         qimg = QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
         pix = QPixmap.fromImage(qimg).scaled(
-            self.view.size(),
+            self.view.contentsRect().size(),
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
@@ -985,6 +1068,148 @@ class MainWindow(QWidget):
         self.log(f"프레임 저장: {path}")
 
     # ---------------- 검출 파라미터 ----------------
+    def open_block_measurement(self):
+        frame = getattr(self, "_last_frame", None)
+        if self.cam_worker is None or frame is None:
+            QMessageBox.information(self, BlockMeasurementDialog.TITLE, "카메라를 먼저 시작하세요.")
+            return
+        if self.mapper is None or self.mapper.is_dummy:
+            QMessageBox.warning(
+                self, BlockMeasurementDialog.TITLE, "작업대 좌표 캘리브레이션이 필요합니다."
+            )
+            return
+        self.btn_hsv_pick.setChecked(False)
+        dialog = BlockMeasurementDialog(frame, self.mapper, self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def open_calibration(self):
+        frame = getattr(self, "_last_frame", None)
+        if self.cam_worker is None or frame is None:
+            self.hsv_hint.setText("캘리브레이션 전에 카메라를 먼저 시작하세요.")
+            return
+        if self.robot.state() != QAbstractSocket.SocketState.UnconnectedState:
+            self.hsv_hint.setText("캘리브레이션 전에 로봇 연결을 해제하세요.")
+            return
+        self.btn_hsv_pick.setChecked(False)
+        dialog = CalibrationDialog(frame, self.cam_index.value(), self.mapper, self)
+        if dialog.exec():
+            self.invalidate_camera_coordinates()
+            self.hsv_hint.setText("좌표 저장 완료. 같은 카메라를 다시 시작하세요.")
+            self.log("캘리브레이션 저장 완료 → 같은 카메라를 다시 시작해 새 좌표 변환 적용")
+        dialog.deleteLater()
+
+    def discard_calibration(self):
+        if self.robot.state() != QAbstractSocket.SocketState.UnconnectedState:
+            self.hsv_hint.setText("캘리브레이션 폐기 전에 로봇 연결을 해제하세요.")
+            return
+        if not config.HOMOGRAPHY_FILE.is_file():
+            self.hsv_hint.setText("폐기할 좌표 캘리브레이션이 없습니다.")
+            return
+        reply = QMessageBox.question(
+            self,
+            "좌표 캘리브레이션 폐기",
+            "현재 좌표 변환과 결과 파일을 보관 폴더로 옮길까요?\n"
+            "카메라를 다시 시작하면 임시 좌표 변환을 사용합니다.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            archive = archive_calibration()
+        except OSError as exc:
+            QMessageBox.warning(self, "좌표 캘리브레이션 폐기 실패", str(exc))
+            return
+        self.invalidate_camera_coordinates()
+        self.calib_label.setText("좌표 캘리브레이션 없음")
+        self.calib_label.setStyleSheet("")
+        self.hsv_hint.setText("좌표 폐기 완료. 카메라를 다시 시작하세요.")
+        if archive is not None:
+            self.log(f"폐기한 좌표 캘리브레이션 보관: {archive}")
+
+    def invalidate_camera_coordinates(self):
+        self.scene_changed_ts = time.time()
+        if self.plan is not None:
+            self.cancel_plan()
+        if self.cam_worker is not None:
+            self.toggle_camera()
+        self.mapper = None
+
+    def toggle_hsv_pick(self, enabled):
+        self.hsv_start = None
+        self.hsv_band.hide()
+        if enabled:
+            if getattr(self, "_last_frame", None) is None:
+                self.btn_hsv_pick.setChecked(False)
+                self.hsv_hint.setText("카메라를 먼저 시작하세요.")
+                return
+            self.view.setCursor(Qt.CursorShape.CrossCursor)
+            self.hsv_hint.setText("막대 안쪽을 드래그하고 마우스를 놓으면 적용됩니다.")
+        else:
+            self.view.unsetCursor()
+
+    def handle_hsv_mouse(self, event):
+        frame = getattr(self, "_last_frame", None)
+        pixmap = self.view.pixmap()
+        if frame is None or pixmap is None or pixmap.isNull():
+            return False
+        image_area = pixmap.rect()
+        image_area.moveCenter(self.view.contentsRect().center())
+        pos = event.position().toPoint()
+        event_type = event.type()
+        if event_type == QEvent.Type.MouseButtonPress:
+            if event.button() != Qt.MouseButton.LeftButton or not image_area.contains(pos):
+                return False
+            self.hsv_start = pos
+            self.hsv_band.setGeometry(QRect(pos, pos))
+            self.hsv_band.show()
+            return True
+        if self.hsv_start is None:
+            return False
+        area = QRect(self.hsv_start, pos).normalized().intersected(image_area)
+        if event_type == QEvent.Type.MouseMove:
+            self.hsv_band.setGeometry(area)
+            return True
+        if event.button() != Qt.MouseButton.LeftButton:
+            return False
+        self.hsv_start = None
+        self.hsv_band.hide()
+        if area.width() < 2 or area.height() < 2:
+            return True
+        height, width = frame.shape[:2]
+        x0 = (area.left() - image_area.left()) * width // image_area.width()
+        y0 = (area.top() - image_area.top()) * height // image_area.height()
+        x1 = math.ceil((area.right() + 1 - image_area.left()) * width / image_area.width())
+        y1 = math.ceil((area.bottom() + 1 - image_area.top()) * height / image_area.height())
+        self.apply_sample_hsv(frame[y0:y1, x0:x1])
+        self.btn_hsv_pick.setChecked(False)
+        return True
+
+    def apply_sample_hsv(self, bgr):
+        hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+        hue = mean_hue(hsv)
+        _, saturation, value, _ = cv2.mean(hsv)
+        s, v = round(saturation), round(value)
+        h = round(hue) % 180 if hue is not None else None
+        h_low, h_high = (0, 179) if h is None else ((h - 20) % 180, (h + 20) % 180)
+        values = {
+            "h_low": h_low,
+            "h_high": h_high,
+            "s_low": max(0, s - 20),
+            "s_high": min(255, s + 20),
+            "v_low": max(0, v - 20),
+            "v_high": min(255, v + 20),
+        }
+        for name, value in values.items():
+            spin = self.param_spins[name]
+            previous = spin.blockSignals(True)
+            spin.setValue(value)
+            spin.blockSignals(previous)
+        self.on_params_changed()
+        h_label = "없음 (H 전체 허용)" if h is None else str(h)
+        self.hsv_hint.setText(f"영역 평균 H {h_label} / S {s} / V {v} · 범위 적용됨")
+
     def current_params(self):
         vals = {name: sp.value() for name, sp in self.param_spins.items()}
         return VisionParams(
@@ -1016,16 +1241,35 @@ class MainWindow(QWidget):
         """스냅샷 이후 로봇이 막대를 움직이지 않았으면 True."""
         return bool(self.snap_sticks) and self.snap_ts > self.scene_changed_ts
 
+    def _queue_snapshot(self, since, *, wait_for_home=True):
+        self.pending_snap = True
+        self.pending_since = since
+        self.pending_wait_home = wait_for_home
+
+    def _snapshot_frame_ready(self, ts):
+        if ts <= self.pending_since:
+            return False
+        if self.pending_wait_home:
+            return self.at_home_ts >= self.pending_since and ts >= self.at_home_ts + SNAP_SETTLE_S
+        if self.busy:
+            return False
+        if self.robot_connected() and self.robot_ready:
+            return self.robot_at_home and ts >= self.at_home_ts + SNAP_SETTLE_S
+        return True
+
     def on_home_snapshot(self):
         """로봇을 홈으로 보내고, AT_HOME 뒤 프레임으로 자동 스냅샷."""
         if self.send_command("HOME", "HOME", target="HOME 후 스냅샷"):
-            self.pending_snap = True
-            self.pending_since = self.current["t0"]
+            self._queue_snapshot(self.current["t0"])
 
     def take_snapshot(self, auto=False):
         if self.cam_worker is None or self.live_ts == 0:
             self.log("카메라 영상이 없어 스냅샷을 찍을 수 없음")
             return
+        if self.pending_intent is not None and self.pending_snap:
+            if not self._snapshot_frame_ready(self.live_ts) or self._hand_in_workspace():
+                return
+            self.pending_snap = False
         if not auto:
             if self.busy:
                 self.log("[주의] 로봇 동작 중 스냅샷: 팔이 막대를 가렸을 수 있음")
@@ -1043,7 +1287,7 @@ class MainWindow(QWidget):
                     f"{s.x:.1f}",
                     f"{s.y:.1f}",
                     f"{s.angle:+.1f}",
-                    f"{s.length:.1f}",
+                    "20 × 20 (윗면)" if s.upright else f"{s.length:.1f} × {s.width:.1f}",
                     "O" if s.in_pick_zone else "X",
                 ]
             else:
@@ -1052,7 +1296,7 @@ class MainWindow(QWidget):
                     "-",
                     "-",
                     f"{s.angle_px:+.1f} (px)",
-                    f"{s.length_px:.0f} (px)",
+                    f"{s.length_px:.0f} × {s.width_px:.0f} px",
                     "-",
                 ]
             for c, v in enumerate(cells):
@@ -1084,6 +1328,12 @@ class MainWindow(QWidget):
     # 로봇 명령
     # =====================================================================
     def on_pick(self):
+        if self.cam_worker is None:
+            self.log("집기 결과를 확인하려면 카메라를 시작하세요")
+            return
+        if self.busy or self.seq is not None or self.exec_wait is not None:
+            self.log("다른 작업 실행 중")
+            return
         s = self.selected
         if s is None:
             self.log("집을 막대를 목록에서 선택하세요")
@@ -1104,14 +1354,8 @@ class MainWindow(QWidget):
             )
             return
         slot = self.dest_combo.currentData()
-        line = f"PICK,{s.x:.1f},{s.y:.1f},{s.angle:.1f},{slot}"
-        if (
-            self.send_command("PICK", line, target=f"막대 #{s.idx} → P{slot}")
-            and self.auto_snap_chk.isChecked()
-        ):
-            # DRL은 PICK이 끝나면(성공·실패 모두) 홈으로 돌아가 AT_HOME을 보낸다 → 그 뒤 자동 스냅샷
-            self.pending_snap = True
-            self.pending_since = self.current["t0"]
+        step = Step(s, slot)
+        self._start_pick_sequence(Plan("PICK", [step], summary=f"막대 {step.label()}"))
 
     def send_command(self, kind, line, target=""):
         if self.busy:
@@ -1120,6 +1364,11 @@ class MainWindow(QWidget):
         if not (self.robot_connected() and self.robot_ready):
             self.log("로봇이 연결되지 않았거나 READY 전")
             return False
+        if kind == "PICK" and not self.robot_is_local():
+            _, x, y, _, _ = line.split(",")
+            if not in_pick_zone(float(x), float(y)):
+                self.log(f"실제 로봇의 DRL 집기 범위 밖이라 PICK 전송 중단 ({x}, {y})")
+                return False
         if self._hand_in_workspace():
             self.log(f"[가리키기] 작업 영역에 손이 보여 {line} 을(를) 보내지 않음")
             self.speak("작업 영역에 손이 있어서 움직이지 않았습니다.")
@@ -1156,12 +1405,12 @@ class MainWindow(QWidget):
             # 그 시각을 기준으로 한다
             # (PICK 후 자동 스냅샷은 AT_HOME 뒤, DONE 전에 찍히기 때문)
             self.scene_changed_ts = self.at_home_ts if self.at_home_ts >= cur["t0"] else time.time()
-        if ok and cur["task_no"] and self.mb_ok:
-            self.increment_task_count(cur["task_no"])
-            self.poll_registers()
-        self.set_task_state(STATE_DONE if ok else STATE_ERROR)
-        self.add_history(cur, ok, reason, elapsed)
-        self.log(f"{cur['kind']} {'완료' if ok else '실패: ' + reason} ({elapsed:.1f}s)")
+        if ok and cur["kind"] == "PICK" and self.seq is not None:
+            self.seq["awaiting_pick_check"] = (cur, elapsed)
+            self.lbl_plan.setText("계획: 집기 결과 영상 확인 중")
+            self.log(f"PICK 동작 완료 · 영상 확인 대기 ({elapsed:.1f}s)")
+        else:
+            self._record_command_result(cur, ok, reason, elapsed)
         self.busy = False
         self.current = None
         self.cmd_label.setText("현재 명령: -")
@@ -1176,12 +1425,20 @@ class MainWindow(QWidget):
             if not ok:
                 self._end_seq(False, f"{self.seq['i'] + 1}번째 PICK 실패: {reason}")
             else:
-                self.seq["last_ok"] = True
                 self._try_continue_seq()
         elif cur["kind"] == "HOME" and self.pending_intent is not None and not ok:
             self.pending_intent = None
+            self.pending_snap = False
             self.lbl_plan.setText("계획: HOME 실패로 취소")
         self.update_buttons()
+
+    def _record_command_result(self, cur, ok, reason, elapsed):
+        if ok and cur["task_no"] and self.mb_ok:
+            self.increment_task_count(cur["task_no"])
+            self.poll_registers()
+        self.set_task_state(STATE_DONE if ok else STATE_ERROR)
+        self.add_history(cur, ok, reason, elapsed)
+        self.log(f"{cur['kind']} {'완료' if ok else '실패: ' + reason} ({elapsed:.1f}s)")
 
     def add_history(self, cur, ok, reason, elapsed):
         r = self.hist_table.rowCount()
@@ -1262,6 +1519,9 @@ class MainWindow(QWidget):
             return
 
         # 3) 새 명령 해석
+        if self.pending_intent is not None:
+            self.pending_intent = None
+            self.pending_snap = False
         #    llm_first(기본): LLM이 먼저. 인터넷·키가 없거나 호출이 실패하면 규칙 파서로 대신
         #    rules_first: 규칙 파서가 먼저, 못 알아들은 문장만 LLM
         if config.INTENT_ORDER == "llm_first" and self._start_llm_parse(text, source):
@@ -1387,15 +1647,11 @@ class MainWindow(QWidget):
             self.send_command("HOME", "HOME", target=f"{source} 명령")
             return
 
-        # 4) 판단에 쓸 스냅샷: 충분히 최근이고 로봇이 홈에 있을 때 찍은 것이면 그대로, 아니면 새로
-        fresh = (
-            self.snapshot_valid()
-            and time.time() - self.snap_ts < SNAP_MAX_AGE_S
-            and (self.robot_at_home or not self.robot_connected())
-        )
-        if fresh:
-            self.plan_and_confirm(intent)
-        elif self.robot_connected() and self.robot_ready and self.cam_worker is not None:
+        # 4) 집기·정렬 명령마다 수신 이후의 영상으로 계획한다.
+        if self.cam_worker is None:
+            self.lbl_plan.setText("계획 불가: 카메라가 꺼져 있음")
+            self.speak("카메라가 꺼져 있습니다.")
+        elif self.robot_connected() and self.robot_ready and not self.robot_at_home:
             self.pending_intent = intent
             self.lbl_plan.setText("계획: 로봇을 홈으로 보내고 새 스냅샷을 찍는 중...")
             self.speak("막대 위치를 확인하겠습니다.")
@@ -1403,12 +1659,10 @@ class MainWindow(QWidget):
             if not self.busy:  # HOME 전송 실패
                 self.pending_intent = None
                 self.lbl_plan.setText("계획: HOME 전송 실패")
-        elif self.cam_worker is not None and self.live_ts:
-            self.take_snapshot()  # 로봇 미연결(테스트): 지금 화면으로 판단
-            self.plan_and_confirm(intent)
         else:
-            self.lbl_plan.setText("계획 불가: 카메라가 꺼져 있음")
-            self.speak("카메라가 꺼져 있습니다.")
+            self.pending_intent = intent
+            self._queue_snapshot(time.time(), wait_for_home=False)
+            self.lbl_plan.setText("계획: 새 스냅샷 대기 중...")
         self.update_buttons()
 
     def plan_and_confirm(self, intent):
@@ -1440,6 +1694,9 @@ class MainWindow(QWidget):
             self.log("로봇이 연결되지 않았거나 작업 중이라 실행할 수 없음")
             self.speak("로봇이 연결되지 않았거나 작업 중이라 실행할 수 없습니다.")
             return
+        if self.cam_worker is None:
+            self.log("집기 결과를 확인하려면 카메라를 시작하세요")
+            return
         if not self.snapshot_valid() or self.snap_ts != getattr(self, "plan_snap_ts", None):
             self.plan = None
             self.lbl_plan.setText("계획: 그 사이 장면이 바뀌어 취소됨 → 명령을 다시 말해 주세요")
@@ -1459,53 +1716,55 @@ class MainWindow(QWidget):
         if self._hand_in_workspace():
             self._start_exec_wait("plan")
             return
+        if len(plan.steps) == 1:
+            self.speak("실행합니다.")
+        self._start_pick_sequence(plan)
+
+    def _start_pick_sequence(self, plan):
         self.plan = None
+        self.pending_intent = None
+        self.pending_snap = False
         self.pointer.lock(time.time())
         self.seq = {
             "plan": plan,
             "i": 0,
             "sent_t0": 0.0,
-            "last_ok": False,
+            "pick_retried": False,
             "abort": False,
             "t_start": time.time(),
         }
         self.log(f"계획 실행: {plan.summary}")
-        if len(plan.steps) == 1:
-            self.speak("실행합니다.")
         self._seq_send_current()
 
-    def _seq_send_current(self):
+    def _seq_send_current(self, *, retry_xy=None):
         seq = self.seq
         plan = seq["plan"]
         step = plan.steps[seq["i"]]
         s = step.stick
-        line = f"PICK,{s.x:.1f},{s.y:.1f},{s.angle:.1f},{step.slot}"
+        x, y = (s.x, s.y) if retry_xy is None else retry_xy
+        line = f"PICK,{x:.1f},{y:.1f},{s.angle:.1f},{step.slot}"
         target = f"[{plan.action} {seq['i'] + 1}/{len(plan.steps)}] 막대 #{s.idx} → P{step.slot}"
-        seq["last_ok"] = False
+        if retry_xy is not None:
+            target += " · 재시도"
         self.lbl_plan.setText(f"실행 중: {target}")
         if len(plan.steps) > 1:
             self.speak(f"{len(plan.steps)}개 중 {seq['i'] + 1}번째 막대를 옮깁니다.")
         if self.send_command("PICK", line, target=target):
             seq["sent_t0"] = self.current["t0"]
-            self.pending_snap = True  # 다음 막대를 찾기 위해 항상 자동 스냅샷
-            self.pending_since = seq["sent_t0"]
+            self._queue_snapshot(seq["sent_t0"])
         else:
             self._end_seq(False, "PICK 전송 실패")
 
     def _try_continue_seq(self):
-        """앞 PICK이 성공했고, 그 뒤 새 스냅샷이 찍혔으면 다음 PICK을 보낸다."""
+        """PICK 동작 후 새 스냅샷으로 결과를 확인한다."""
         seq = self.seq
-        if seq is None or self.busy or not seq["last_ok"]:
+        if seq is None or self.busy or "awaiting_pick_check" not in seq:
             return
-        last = seq["i"] >= len(seq["plan"].steps) - 1
-        if last:  # 마지막 PICK 성공 → 다음 막대를 찾을 필요 없음 (막대가 안 보여도 끝냄)
-            self._end_seq(True)
+        if self.cam_worker is None:
+            self._end_seq(False, "카메라가 꺼져 집기 결과를 확인할 수 없음")
             return
-        if self.cam_worker is None:  # 카메라가 꺼지면 다음 막대를 찾을 수 없음
-            self._end_seq(False, "카메라가 꺼져 다음 막대를 찾을 수 없음")
+        if self.at_home_ts < seq["sent_t0"] or self.snap_ts < self.at_home_ts + SNAP_SETTLE_S:
             return
-        if self.snap_ts <= seq["sent_t0"] or not self.snapshot_valid():
-            return  # 아직 새 스냅샷 전 → 스냅샷이 찍히면 다시 호출됨
         if self.exec_wait is not None:
             return
         if self._hand_in_workspace() and not seq["abort"]:
@@ -1514,8 +1773,28 @@ class MainWindow(QWidget):
         if seq["abort"]:
             self._end_seq(False, "사용자가 취소 (진행 중이던 PICK까지만 실행)")
             return
-        seq["i"] += 1
         plan = seq["plan"]
+        # 단일 집기는 막대가 사라져 검출 목록이 비어도 완료할 수 있다.
+        needs_detected_coords = plan.action == "SORT" or bool(self.snap_sticks)
+        if self.mapper is None or (
+            needs_detected_coords and not any(s.has_robot_coords for s in self.snap_sticks)
+        ):
+            self._end_seq(False, "새 스냅샷에서 막대 좌표를 확인할 수 없음")
+            return
+        picked = plan.steps[seq["i"]].stick
+        remaining = rematch(picked, self.snap_sticks, require_pick_zone=False)
+        if remaining is not None:
+            if seq["pick_retried"]:
+                self._end_seq(
+                    False, f"{seq['i'] + 1}번째 막대가 재시도 후에도 집기 위치에 남아 있음"
+                )
+            else:
+                self._retry_pick(remaining)
+            return
+        cur, elapsed = seq.pop("awaiting_pick_check")
+        self._record_command_result(cur, True, "원래 집기 위치에서 막대가 사라짐", elapsed)
+        seq["i"] += 1
+        seq["pick_retried"] = False
         if seq["i"] >= len(plan.steps):
             self._end_seq(True)
             return
@@ -1529,10 +1808,45 @@ class MainWindow(QWidget):
         step.stick = new
         self._seq_send_current()
 
+    def _retry_pick(self, remaining):
+        seq = self.seq
+        cur, elapsed = seq["awaiting_pick_check"]
+        direction = cur.get("contact_base_xy")
+        if direction is not None:
+            dx, dy = direction
+            x = remaining.x - PICK_RETRY_SHIFT_MM * dx
+            y = remaining.y - PICK_RETRY_SHIFT_MM * dy
+            basis = "접촉 방향"
+        else:
+            center_x = sum(config.PICK_X_RANGE) / 2
+            center_y = sum(config.PICK_Y_RANGE) / 2
+            x = remaining.x + max(
+                -PICK_RETRY_SHIFT_MM, min(PICK_RETRY_SHIFT_MM, center_x - remaining.x)
+            )
+            y = remaining.y + max(
+                -PICK_RETRY_SHIFT_MM, min(PICK_RETRY_SHIFT_MM, center_y - remaining.y)
+            )
+            basis = "작업 영역 중앙 방향"
+        if not in_pick_zone(x, y):
+            self._end_seq(False, "재시도 좌표가 집기 영역 밖에 있음")
+            return
+        seq.pop("awaiting_pick_check")
+        self._record_command_result(cur, False, "막대가 집기 위치에 남아 재시도", elapsed)
+        seq["pick_retried"] = True
+        seq["plan"].steps[seq["i"]].stick = remaining
+        self.log(
+            f"집기 재시도 ({basis}): ({remaining.x:.1f}, {remaining.y:.1f}) → ({x:.1f}, {y:.1f})"
+        )
+        self._seq_send_current(retry_xy=(x, y))
+
     def _end_seq(self, ok, reason=""):
         seq, self.seq = self.seq, None
         if seq is None:
             return
+        if "awaiting_pick_check" in seq:
+            self.pending_snap = False
+            cur, motion_elapsed = seq["awaiting_pick_check"]
+            self._record_command_result(cur, False, reason, motion_elapsed)
         plan = seq["plan"]
         elapsed = time.time() - seq["t_start"]
         if plan.action == "SORT":
@@ -1589,7 +1903,8 @@ class MainWindow(QWidget):
             self.set_task_state(STATE_IDLE)
         elif self.pending_intent is not None:
             self.pending_intent = None
-            self.lbl_plan.setText("계획: 취소됨 (홈 이동은 계속)")
+            self.pending_snap = False
+            self.lbl_plan.setText("계획: 취소됨 (홈 이동은 계속)" if self.busy else "계획: 취소됨")
             self.log("명령 취소 (스냅샷 대기 중)")
         elif self.seq is not None:
             self.seq["abort"] = True
@@ -1881,6 +2196,37 @@ class MainWindow(QWidget):
     # =====================================================================
     # 음성 인식 (6단계)
     # =====================================================================
+    def refresh_stt_inputs(self):
+        selected = self.stt_device_combo.currentText()
+        try:
+            inputs = stt.ufo_inputs()
+        except Exception as exc:
+            inputs = []
+            self.log(f"[STT] 마이크 목록 확인 실패: {exc}")
+        blocked = self.stt_device_combo.blockSignals(True)
+        self.stt_device_combo.clear()
+        for index, label in inputs:
+            self.stt_device_combo.addItem(label, index)
+        if not inputs:
+            self.stt_device_combo.addItem("UFO 마이크 없음")
+        else:
+            i = self.stt_device_combo.findText(selected)
+            if i < 0 and config.STT_DEVICE is not None:
+                i = self.stt_device_combo.findData(config.STT_DEVICE)
+            if i >= 0:
+                self.stt_device_combo.setCurrentIndex(i)
+        self.stt_device_combo.blockSignals(blocked)
+        self.update_stt_input_status()
+
+    def update_stt_input_status(self, *_):
+        self.stt_device_combo.setToolTip(self.stt_device_combo.currentText())
+        if self.recognizer is not None:
+            available = self.stt_device_combo.currentData() is not None
+            self.stt_status.setText(
+                f"STT 준비됨 ({self.recognizer.engine})" if available else "UFO 미연결"
+            )
+        self.update_buttons()
+
     def start_stt_loading(self):
         ok, msg = stt.check_available()
         if not ok:
@@ -1895,16 +2241,18 @@ class MainWindow(QWidget):
 
     def on_stt_loaded(self, recognizer, msg):
         self.recognizer = recognizer
-        self.stt_status.setText(
-            f"STT 준비됨 ({recognizer.engine})" if recognizer else "STT 로드 실패"
-        )
+        if recognizer is None:
+            self.stt_status.setText("STT 로드 실패")
         self.stt_status.setToolTip(msg)
         for line in msg.splitlines():
             self.log(f"[STT] {line}")
-        self.update_buttons()
+        self.update_stt_input_status()
 
     def start_listening(self):
         if self.recognizer is None or self.stt_worker is not None:
+            return
+        device = self.stt_device_combo.currentData()
+        if device is None:
             return
         if self.recorder is not None and self.recorder.recording:
             return
@@ -1913,11 +2261,15 @@ class MainWindow(QWidget):
             return
         self.tts.stop()  # 스피커 소리가 마이크에 들어가지 않게 먼저 끊는다
         try:
-            self.recorder = stt.Recorder()
+            self.recorder = stt.Recorder(device=device)
             self.recorder.start()
         except Exception as e:
             self.recorder = None
             self.log(f"[STT] 마이크 열기 실패: {e}")
+            self.refresh_stt_inputs()
+            if self.stt_device_combo.currentData() is not None:
+                self.stt_status.setText("UFO 마이크 열기 실패")
+                self.stt_device_combo.setToolTip(str(e))
             return
         self.btn_listen.setText("듣는 중... (떼면 인식)")
         self.set_task_state(STATE_LISTEN)
@@ -1969,6 +2321,18 @@ class MainWindow(QWidget):
     def eventFilter(self, obj, ev):
         """Space를 누르고 있는 동안 녹음 (입력란에 글을 쓰는 중이면 제외)."""
         if (
+            obj is self.view
+            and self.btn_hsv_pick.isChecked()
+            and ev.type()
+            in (
+                QEvent.Type.MouseButtonPress,
+                QEvent.Type.MouseMove,
+                QEvent.Type.MouseButtonRelease,
+            )
+            and self.handle_hsv_mouse(ev)
+        ):
+            return True
+        if (
             ev.type() in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease)
             and ev.key() == Qt.Key.Key_Space
             and self.isActiveWindow()
@@ -2017,6 +2381,8 @@ class MainWindow(QWidget):
         self.log("로봇 연결 해제")
         if self.busy:
             self.finish_command(False, "작업 중 로봇 연결 끊김")
+        elif self.seq is not None and "awaiting_pick_check" in self.seq:
+            self._end_seq(False, "집기 결과 확인 중 로봇 연결 끊김")
         self.update_buttons()
 
     def on_robot_error(self, _err):
@@ -2049,6 +2415,22 @@ class MainWindow(QWidget):
             self._update_pos_table(self.tcp_table, xyz, self.prev_xyz, self.base_xyz)
             self._update_pos_table(self.joint_table, joint, self.prev_joint, self.base_joint)
             self.prev_xyz, self.prev_joint = xyz, joint
+
+        elif cmd == "PICK WRENCH":
+            self.log(f"로봇: {line}")
+            if not self.busy or self.current is None or self.current["kind"] != "PICK":
+                return
+            try:
+                vals = [float(v) for v in body.split(",")]
+                if len(vals) != 15 or not all(map(math.isfinite, vals)):
+                    raise ValueError
+            except ValueError:
+                self.log("집기 힘·토크 형식 오류")
+                return
+            direction = pick_contact_base_xy(vals[:6], vals[6:12], vals[12:])
+            self.current["contact_base_xy"] = direction
+            if direction is not None:
+                self.log(f"PC 접촉 방향 (베이스 XY): ({direction[0]:+.3f}, {direction[1]:+.3f})")
 
         elif cmd == "DONE":
             try:

@@ -31,13 +31,20 @@ import csv
 import json
 import time
 from pathlib import Path
+from tempfile import mkdtemp
 
 import config
 import cv2
 import numpy as np
 from robot_link import RobotError, RobotLink
 
-from vision import PixelToRobot, Undistorter, in_pick_zone, open_camera
+from vision import (
+    PixelToRobot,
+    Undistorter,
+    check_calibration_frame_size,
+    in_pick_zone,
+    open_camera,
+)
 
 MARK_Z = 15.0  # 마커 붙일 때 그리퍼 중심 높이 (mm). 낮을수록 눈대중 오차가 줄어듦
 CHECK_Z = 15.0  # 검증 모드에서 내려갈 높이
@@ -60,6 +67,12 @@ def compute_homography(pixels, points):
     교차검증(leave-one-out): 점 하나를 빼고 구한 H로 그 점을 예측했을 때의 오차.
     처음 보는 위치에서의 실제 정확도에 더 가깝다.
     """
+    H, fit, residuals = compute_homography_residuals(pixels, points)
+    return H, fit, np.linalg.norm(residuals, axis=1)
+
+
+def compute_homography_residuals(pixels, points):
+    """호모그래피, 적합 오차 크기, 점별 교차검증 ΔX·ΔY를 반환한다."""
     src = np.asarray(pixels, np.float64)
     dst = np.asarray(points, np.float64)
     if len(src) < 4:
@@ -77,11 +90,11 @@ def compute_homography(pixels, points):
             keep = [j for j in range(len(src)) if j != i]
             Hi, _ = cv2.findHomography(src[keep], dst[keep], 0)
             if Hi is None:
-                loo.append(float("nan"))
+                loo.append((float("nan"), float("nan")))
                 continue
             p = cv2.perspectiveTransform(src[i].reshape(1, 1, 2), Hi).reshape(2)
-            loo.append(float(np.linalg.norm(p - dst[i])))
-    return H, fit, np.asarray(loo)
+            loo.append(p - dst[i])
+    return H, fit, np.asarray(loo, dtype=np.float64).reshape(-1, 2)
 
 
 def refine_click(gray, u, v, radius=30):
@@ -188,7 +201,7 @@ def click_points(frame, labels, title="calibration"):
 # ============================================================
 # 저장
 # ============================================================
-def save_result(H, pixels, points, fit, loo, frame, cam_index):
+def save_result(H, pixels, points, fit, loo, frame, cam_index, *, validation=None):
     calib_dir = config.HOMOGRAPHY_FILE.parent
     calib_dir.mkdir(parents=True, exist_ok=True)
     if config.HOMOGRAPHY_FILE.exists():  # 이전 결과는 날짜를 붙여 보관
@@ -207,19 +220,22 @@ def save_result(H, pixels, points, fit, loo, frame, cam_index):
         "fit_error_mm": [round(float(e), 2) for e in fit],
         "loo_error_mm": [round(float(e), 2) for e in loo],
     }
+    if validation is not None:
+        report["validation"] = validation
     (calib_dir / "calib_report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
     img = frame.copy()
     mapper = PixelToRobot(H)
+    point_numbers = range(1, len(points) + 1) if validation is None else validation["point_numbers"]
     for i, ((u, v), (x, y)) in enumerate(zip(pixels, points, strict=True)):
         pu, pv = mapper.to_pixel([[x, y]])[0]  # 로봇 좌표를 다시 화면으로 → 클릭점과 비교
         cv2.drawMarker(img, (int(u), int(v)), (0, 0, 255), cv2.MARKER_CROSS, 20, 2)
         cv2.circle(img, (int(pu), int(pv)), 6, (0, 255, 0), 2)
         cv2.putText(
             img,
-            f"{i + 1}: {fit[i]:.1f}mm",
+            f"{point_numbers[i]}: {fit[i]:.1f}mm",
             (int(u) + 8, int(v) - 8),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.55,
@@ -229,6 +245,30 @@ def save_result(H, pixels, points, fit, loo, frame, cam_index):
         )
     cv2.imwrite(str(calib_dir / "calib_result.png"), img)
     print(f"저장: {config.HOMOGRAPHY_FILE}, calib_report.json, calib_result.png")
+
+
+def archive_calibration():
+    """사용 중인 XY 변환과 결과 파일을 복구 가능한 폴더로 옮긴다."""
+    homography = config.HOMOGRAPHY_FILE
+    if not homography.is_file():
+        return None
+    archive = Path(mkdtemp(prefix="discarded_", dir=homography.parent))
+    files = (
+        homography.with_name("calib_report.json"),
+        homography.with_name("calib_result.png"),
+        homography,
+    )
+    moved = []
+    try:
+        for path in files:
+            if path == homography or path.is_file():
+                path.rename(archive / path.name)
+                moved.append(path)
+    except OSError:
+        for path in reversed(moved):
+            (archive / path.name).rename(path)
+        raise
+    return archive
 
 
 def print_errors(fit, loo, tol):
@@ -266,12 +306,18 @@ def open_cam_or_image(args):
     return cap, und, None
 
 
+def read_robot_points(path):
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        return [
+            (float(row[0]), float(row[1]))
+            for row in csv.reader(f)
+            if row and not row[0].lstrip().startswith("#")
+        ]
+
+
 def run_calibration(args):
     if args.points_file:
-        with open(args.points_file, newline="", encoding="utf-8-sig") as f:
-            points = [
-                (float(r[0]), float(r[1])) for r in csv.reader(f) if r and not r[0].startswith("#")
-            ]
+        points = read_robot_points(args.points_file)
         link = None
     else:
         points = grid_points(args.cols, args.rows)
@@ -325,6 +371,7 @@ def run_verify(args):
                 link.home()
                 time.sleep(0.5)
             frame = still if still is not None else grab_frame(cap, und)
+            check_calibration_frame_size((frame.shape[1], frame.shape[0]), config.HOMOGRAPHY_FILE)
             pts = click_points(frame, ["check point"], title="verify")
             if pts is None:
                 break
@@ -377,5 +424,5 @@ if __name__ == "__main__":
     a = ap.parse_args()
     try:
         run_verify(a) if a.verify else run_calibration(a)
-    except (RobotError, TimeoutError, ConnectionError, OSError) as e:
+    except (RobotError, TimeoutError, ConnectionError, OSError, ValueError) as e:
         print(f"[오류] {e}")

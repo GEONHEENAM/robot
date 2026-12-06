@@ -106,6 +106,36 @@ def check_available(engine=None):
     return True, "사용 가능"
 
 
+def ufo_inputs():
+    """허용되는 UFO 입력 장치 번호와 표시 이름을 우선순위대로 반환한다."""
+    if sd is None:
+        return []
+    hostapis = sd.query_hostapis()
+    priority = {"Windows WASAPI": 0, "MME": 1, "Windows DirectSound": 2, "Windows WDM-KS": 3}
+    allowed = config.STT_DEVICE_NAME.casefold()
+    inputs = []
+    for index, dev in enumerate(sd.query_devices()):
+        name = dev["name"]
+        lower = name.casefold()
+        is_mix = any(term in lower for term in ("stereo mix", "스테레오 믹스", "loopback"))
+        if dev["max_input_channels"] > 0 and allowed and allowed in lower and not is_mix:
+            api = hostapis[dev["hostapi"]]["name"]
+            inputs.append((priority.get(api, len(priority)), index, f"{name} [{api}]"))
+    return [(index, label) for _, index, label in sorted(inputs)]
+
+
+def resolve_input(device=None):
+    inputs = ufo_inputs()
+    if not inputs:
+        raise RuntimeError(f"{config.STT_DEVICE_NAME} 마이크를 찾을 수 없습니다.")
+    requested = config.STT_DEVICE if device is None else device
+    if requested is None:
+        return inputs[0][0]
+    if any(index == requested for index, _ in inputs):
+        return requested
+    raise RuntimeError(f"선택한 입력 {requested}번은 사용할 수 있는 UFO 마이크가 아닙니다.")
+
+
 def resample(audio, src_rate, dst_rate=SAMPLE_RATE):
     """int16 모노 → dst_rate (선형 보간). 마이크가 16kHz를 지원하지 않을 때만 쓴다."""
     if src_rate == dst_rate or len(audio) == 0:
@@ -120,7 +150,7 @@ def resample(audio, src_rate, dst_rate=SAMPLE_RATE):
 # 녹음 (누르고 말하기)
 # ============================================================
 class Recorder:
-    def __init__(self, device=config.STT_DEVICE, max_seconds=config.STT_MAX_SECONDS):
+    def __init__(self, device=None, max_seconds=config.STT_MAX_SECONDS):
         self.device = device
         self.max_seconds = max_seconds
         self.stream = None
@@ -139,29 +169,35 @@ class Recorder:
     def start(self):
         if sd is None:
             raise RuntimeError("sounddevice 미설치")
+        device = resolve_input(self.device)
         self.chunks = []
         self.t0 = time.time()
         try:
-            self.stream = sd.InputStream(
+            stream = sd.InputStream(
                 samplerate=SAMPLE_RATE,
                 channels=1,
                 dtype="int16",
-                device=self.device,
+                device=device,
                 callback=self._callback,
             )
             self.rate = SAMPLE_RATE
         except Exception:
             # 16kHz를 못 받는 장치 → 장치 기본 샘플레이트로 녹음 후 변환
-            info = sd.query_devices(self.device, "input")
+            info = sd.query_devices(device, "input")
             self.rate = int(info["default_samplerate"])
-            self.stream = sd.InputStream(
+            stream = sd.InputStream(
                 samplerate=self.rate,
                 channels=1,
                 dtype="int16",
-                device=self.device,
+                device=device,
                 callback=self._callback,
             )
-        self.stream.start()
+        try:
+            stream.start()
+        except Exception:
+            stream.close()
+            raise
+        self.stream = stream
 
     def stop(self):
         """녹음을 멈추고 16kHz int16 배열을 돌려준다."""
@@ -580,6 +616,10 @@ def main(argv=None):
         ok, msg = (sd is not None, "sounddevice 미설치") if a.compare else check_available(a.engine)
         if not ok:
             raise SystemExit(f"STT 사용 불가: {msg}")
+        try:
+            resolve_input()
+        except (RuntimeError, sd.PortAudioError) as exc:
+            raise SystemExit(f"STT 사용 불가: {exc}") from exc
     if a.compare:
         run_compare(a.compare)
         return
