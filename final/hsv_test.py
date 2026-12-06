@@ -2,10 +2,10 @@
 
 import argparse
 
+import config
 import cv2
 import numpy as np
 
-import config
 from vision import mean_hue, open_camera
 
 WINDOW = "hsv_test"
@@ -56,8 +56,7 @@ def hsv_lines(bgr):
 
     return (
         f"Mean   H: {h_average}  S: {s.mean():.1f}  V: {v.mean():.1f}",
-        f"P05-95 H: {h_range}  S: {sv_lo[0]:.0f}-{sv_hi[0]:.0f}"
-        f"  V: {sv_lo[1]:.0f}-{sv_hi[1]:.0f}",
+        f"P05-95 H: {h_range}  S: {sv_lo[0]:.0f}-{sv_hi[0]:.0f}  V: {sv_lo[1]:.0f}-{sv_hi[1]:.0f}",
     )
 
 

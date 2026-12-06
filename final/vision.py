@@ -247,8 +247,9 @@ BLOCK_SAMPLES_PER_MM = 2
 def _fit_block_box(points_xy, angle):
     """검출 윤곽과 교집합 비율이 가장 큰 규격 사각형을 로봇 XY에서 찾는다."""
     radians = math.radians(angle)
-    basis = np.array([[math.cos(radians), -math.sin(radians)],
-                      [math.sin(radians), math.cos(radians)]])
+    basis = np.array(
+        [[math.cos(radians), -math.sin(radians)], [math.sin(radians), math.cos(radians)]]
+    )
     local = points_xy @ basis
     longest = max(BLOCK_LENGTHS_MM)
     # 한 블록의 최대 규격을 크게 넘는 덩어리는 탐색 영상 크기를 제한한다.
@@ -272,8 +273,10 @@ def _fit_block_box(points_xy, angle):
     for length in BLOCK_LENGTHS_MM:
         width = length * scale
         overlap = (
-            integral[height:, width:] - integral[:-height, width:]
-            - integral[height:, :-width] + integral[:-height, :-width]
+            integral[height:, width:]
+            - integral[:-height, width:]
+            - integral[height:, :-width]
+            + integral[:-height, :-width]
         )
         largest = overlap.max()
         # IoU는 사각형 밖으로 튀어나온 마스크와 사각형 안의 빈 부분을 모두 평가한다.
@@ -380,8 +383,9 @@ class StickDetector:
                     if not (s.upright or passes_aspect):
                         continue
                     center = fixed_box.mean(axis=0)
-                    ends = np.array([(fixed_box[0] + fixed_box[3]) / 2,
-                                     (fixed_box[1] + fixed_box[2]) / 2])
+                    ends = np.array(
+                        [(fixed_box[0] + fixed_box[3]) / 2, (fixed_box[1] + fixed_box[2]) / 2]
+                    )
                     center_px, a_px, b_px = mapper.to_pixel([center, *ends])
                     s.raw_box_px, s.box_px = s.box_px, mapper.to_pixel(fixed_box)
                     s.x, s.y = map(float, center)
@@ -415,7 +419,9 @@ def _text(img, s, org, color, scale=0.55, bg=True):
     cv2.putText(img, s, (x, y), font, scale, color, 1, cv2.LINE_AA)
 
 
-def draw_detections(img, sticks, mapper=None, target=None, info_lines=(), targets=(), *, show_raw_box=False):
+def draw_detections(
+    img, sticks, mapper=None, target=None, info_lines=(), targets=(), *, show_raw_box=False
+):
     """img(BGR 또는 마스크) 위에 검출 결과를 그린 복사본을 돌려준다.
 
     target  : 수동 선택한 막대 1개 (TARGET 표시)

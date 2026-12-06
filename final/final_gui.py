@@ -84,8 +84,8 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-
 from ui_layout import fit_to_screen, scrollable
+
 from vision import (
     StickDetector,
     Undistorter,
@@ -714,7 +714,9 @@ class MainWindow(QWidget):
         self.aspect_spin.setRange(1.0, 20.0)
         self.aspect_spin.setSingleStep(0.1)
         self.aspect_spin.setValue(float(self.params.min_aspect))
-        self.aspect_spin.setToolTip("보정이 적용된 20×20 mm 윗면에는 이 가로세로비 하한을 적용하지 않습니다.")
+        self.aspect_spin.setToolTip(
+            "보정이 적용된 20×20 mm 윗면에는 이 가로세로비 하한을 적용하지 않습니다."
+        )
         self.invert_chk = QCheckBox("마스크 반전")
         self.invert_chk.setChecked(bool(self.params.invert))
         self.btn_param_save = QPushButton("파라미터 저장")
@@ -890,7 +892,9 @@ class MainWindow(QWidget):
         )
         for b in (self.btn_home, self.btn_task1, self.btn_task2):
             b.setEnabled(can_cmd)
-        self.btn_pick.setEnabled(can_cmd and self.cam_worker is not None and self.selected is not None)
+        self.btn_pick.setEnabled(
+            can_cmd and self.cam_worker is not None and self.selected is not None
+        )
         self.snap_btn.setEnabled(self.cam_worker is not None)
         self.btn_home_snap.setEnabled(can_cmd and self.cam_worker is not None)
 
@@ -1029,7 +1033,12 @@ class MainWindow(QWidget):
         else:
             shown = sticks
         img = draw_detections(
-            base, shown, self.mapper, target=self.selected, info_lines=info, targets=targets,
+            base,
+            shown,
+            self.mapper,
+            target=self.selected,
+            info_lines=info,
+            targets=targets,
             show_raw_box=self.raw_box_chk.isChecked(),
         )
         if self.point_on and self.hand is not None:
@@ -1065,7 +1074,9 @@ class MainWindow(QWidget):
             QMessageBox.information(self, BlockMeasurementDialog.TITLE, "카메라를 먼저 시작하세요.")
             return
         if self.mapper is None or self.mapper.is_dummy:
-            QMessageBox.warning(self, BlockMeasurementDialog.TITLE, "작업대 좌표 캘리브레이션이 필요합니다.")
+            QMessageBox.warning(
+                self, BlockMeasurementDialog.TITLE, "작업대 좌표 캘리브레이션이 필요합니다."
+            )
             return
         self.btn_hsv_pick.setChecked(False)
         dialog = BlockMeasurementDialog(frame, self.mapper, self)
@@ -1774,7 +1785,9 @@ class MainWindow(QWidget):
         remaining = rematch(picked, self.snap_sticks, require_pick_zone=False)
         if remaining is not None:
             if seq["pick_retried"]:
-                self._end_seq(False, f"{seq['i'] + 1}번째 막대가 재시도 후에도 집기 위치에 남아 있음")
+                self._end_seq(
+                    False, f"{seq['i'] + 1}번째 막대가 재시도 후에도 집기 위치에 남아 있음"
+                )
             else:
                 self._retry_pick(remaining)
             return
@@ -1807,8 +1820,12 @@ class MainWindow(QWidget):
         else:
             center_x = sum(config.PICK_X_RANGE) / 2
             center_y = sum(config.PICK_Y_RANGE) / 2
-            x = remaining.x + max(-PICK_RETRY_SHIFT_MM, min(PICK_RETRY_SHIFT_MM, center_x - remaining.x))
-            y = remaining.y + max(-PICK_RETRY_SHIFT_MM, min(PICK_RETRY_SHIFT_MM, center_y - remaining.y))
+            x = remaining.x + max(
+                -PICK_RETRY_SHIFT_MM, min(PICK_RETRY_SHIFT_MM, center_x - remaining.x)
+            )
+            y = remaining.y + max(
+                -PICK_RETRY_SHIFT_MM, min(PICK_RETRY_SHIFT_MM, center_y - remaining.y)
+            )
             basis = "작업 영역 중앙 방향"
         if not in_pick_zone(x, y):
             self._end_seq(False, "재시도 좌표가 집기 영역 밖에 있음")
@@ -1817,7 +1834,9 @@ class MainWindow(QWidget):
         self._record_command_result(cur, False, "막대가 집기 위치에 남아 재시도", elapsed)
         seq["pick_retried"] = True
         seq["plan"].steps[seq["i"]].stick = remaining
-        self.log(f"집기 재시도 ({basis}): ({remaining.x:.1f}, {remaining.y:.1f}) → ({x:.1f}, {y:.1f})")
+        self.log(
+            f"집기 재시도 ({basis}): ({remaining.x:.1f}, {remaining.y:.1f}) → ({x:.1f}, {y:.1f})"
+        )
         self._seq_send_current(retry_xy=(x, y))
 
     def _end_seq(self, ok, reason=""):

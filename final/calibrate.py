@@ -38,7 +38,13 @@ import cv2
 import numpy as np
 from robot_link import RobotError, RobotLink
 
-from vision import PixelToRobot, Undistorter, check_calibration_frame_size, in_pick_zone, open_camera
+from vision import (
+    PixelToRobot,
+    Undistorter,
+    check_calibration_frame_size,
+    in_pick_zone,
+    open_camera,
+)
 
 MARK_Z = 15.0  # 마커 붙일 때 그리퍼 중심 높이 (mm). 낮을수록 눈대중 오차가 줄어듦
 CHECK_Z = 15.0  # 검증 모드에서 내려갈 높이

@@ -2,15 +2,21 @@
 
 import cv2
 import numpy as np
-from calibrate import compute_homography, compute_homography_residuals, grid_points, refine_click, save_result
+from calibrate import (
+    compute_homography,
+    compute_homography_residuals,
+    grid_points,
+    refine_click,
+    save_result,
+)
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QImage, QPixmap
 from PyQt6.QtWidgets import (
     QCheckBox,
     QDialog,
     QDoubleSpinBox,
-    QHeaderView,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QPushButton,
     QSizePolicy,
@@ -20,10 +26,9 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-
 from ui_layout import fit_to_screen, scrollable
-from vision import PixelToRobot
 
+from vision import PixelToRobot
 
 # 수동 입력과 ArUco가 로봇이 찍는 3×3 좌표를 공유한다.
 CALIBRATION_POINTS = tuple(grid_points())
@@ -195,11 +200,19 @@ class BlockMeasurementDialog(QDialog):
             cv2.polylines(display, [corners], len(corners) == 4, (0, 210, 255), 2, cv2.LINE_AA)
         for index, (u, v) in enumerate(corners, 1):
             cv2.circle(display, (u, v), 4, (0, 210, 255), -1, cv2.LINE_AA)
-            cv2.putText(display, str(index), (u + 7, v - 7), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.65, (0, 210, 255), 2, cv2.LINE_AA)
+            cv2.putText(
+                display,
+                str(index),
+                (u + 7, v - 7),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (0, 210, 255),
+                2,
+                cv2.LINE_AA,
+            )
         if self.zoom_origin is not None:
             left, top = self.zoom_origin
-            display = display[top:top + 270, left:left + 480]
+            display = display[top : top + 270, left : left + 480]
         self.image.show_frame(display)
         if self.selecting_zoom:
             self.result.setText("확대할 블록을 클릭하세요.")
@@ -269,7 +282,9 @@ class CalibrationDialog(QDialog):
         form.addLayout(controls)
         self.auto_center = QCheckBox("마커 중심 자동 맞춤")
         self.auto_center.setChecked(True)
-        self.auto_center.setToolTip("Shift를 누르고 클릭하면 해당 점은 클릭 위치 그대로 입력됩니다.")
+        self.auto_center.setToolTip(
+            "Shift를 누르고 클릭하면 해당 점은 클릭 위치 그대로 입력됩니다."
+        )
         for label, callback in (
             ("ArUco 자동 보정", self.auto_calibrate),
             ("선택 행 클릭 초기화", self.clear_point),
@@ -338,8 +353,13 @@ class CalibrationDialog(QDialog):
             cv2.drawMarker(image, pos, (0, 0, 255), cv2.MARKER_CROSS, 20, 2)
             label = f"{row + 1} (ID {tags[row]})" if row in tags else str(row + 1)
             cv2.putText(
-                image, label, (pos[0] + 8, pos[1] - 8),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2,
+                image,
+                label,
+                (pos[0] + 8, pos[1] - 8),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (0, 0, 255),
+                2,
             )
         self.preview.show_frame(image)
 
@@ -397,7 +417,11 @@ class CalibrationDialog(QDialog):
     def calculate(self):
         self.invalidate_result()
         markers = [marker for marker, row in ARUCO_ROWS.items() if row in self.pixels]
-        rows = [ARUCO_ROWS[marker] for marker in markers] if self.aruco_mode else range(len(CALIBRATION_POINTS))
+        rows = (
+            [ARUCO_ROWS[marker] for marker in markers]
+            if self.aruco_mode
+            else range(len(CALIBRATION_POINTS))
+        )
         partial_aruco = self.aruco_mode and len(markers) < len(ARUCO_ROWS)
         validation = None
         try:
@@ -448,7 +472,8 @@ class CalibrationDialog(QDialog):
                             "delta_y_mm": round(float(residuals[i, 1]), 2),
                             "error_mm": round(checks[i], 2),
                         }
-                        for i, marker in enumerate(markers) if checks[i] is not None
+                        for i, marker in enumerate(markers)
+                        if checks[i] is not None
                     ],
                 }
         except (ValueError, cv2.error, np.linalg.LinAlgError) as exc:
@@ -474,7 +499,13 @@ class CalibrationDialog(QDialog):
         mapper, pixels, points, fit, loo, validation = self.result
         try:
             save_result(
-                mapper.H, pixels, points, fit, loo, self.frame, self.camera_index,
+                mapper.H,
+                pixels,
+                points,
+                fit,
+                loo,
+                self.frame,
+                self.camera_index,
                 validation=validation,
             )
         except (OSError, cv2.error) as exc:

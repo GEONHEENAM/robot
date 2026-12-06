@@ -175,9 +175,14 @@ def camera_test(args, board):
                 if missing_since is None:
                     missing_since = now
                 if now - missing_since >= FRAME_TIMEOUT_S:
-                    stage = "첫 프레임을 받지 못했습니다" if image_size is None else "영상 수신이 끊겼습니다"
+                    stage = (
+                        "첫 프레임을 받지 못했습니다"
+                        if image_size is None
+                        else "영상 수신이 끊겼습니다"
+                    )
                     raise OSError(
-                        f"카메라 {args.camera}: {stage}. 카메라 번호와 다른 앱의 사용 여부를 확인하세요."
+                        f"카메라 {args.camera}: {stage}. "
+                        "카메라 번호와 다른 앱의 사용 여부를 확인하세요."
                     )
                 cv2.imshow(WINDOW, waiting)
                 key, closed = preview_key(30)
@@ -286,7 +291,9 @@ def main():
     )
     parser.add_argument("--board-image", type=Path, help="지정한 PNG를 만들고 종료")
     parser.add_argument("--min-views", type=int, default=10, help="보정에 필요한 최소 샘플 수")
-    parser.add_argument("--output", type=Path, default=config.CHARUCO_CALIB_FILE, help="보정 NPZ 저장 경로")
+    parser.add_argument(
+        "--output", type=Path, default=config.CHARUCO_CALIB_FILE, help="보정 NPZ 저장 경로"
+    )
     args = parser.parse_args()
 
     try:

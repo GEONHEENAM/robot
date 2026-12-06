@@ -55,7 +55,11 @@ class Step:
     slot: int
 
     def label(self):
-        size = "윗면 20×20 mm" if getattr(self.stick, "upright", False) else f"{self.stick.length:.0f}mm"
+        size = (
+            "윗면 20×20 mm"
+            if getattr(self.stick, "upright", False)
+            else f"{self.stick.length:.0f}mm"
+        )
         return f"#{self.stick.idx} ({size}) → P{self.slot}"
 
 
@@ -176,7 +180,9 @@ def make_plan(intent, sticks, default_slot):
 
     if intent.action == "SORT":
         if len(cands) > 1 and any(getattr(s, "upright", False) for s in cands):
-            return PlanResult(error="세운 블록의 길이를 확인할 수 없음 → 블록을 눕힌 뒤 길이순으로 정렬해 주세요")
+            return PlanResult(
+                error="세운 블록의 길이를 확인할 수 없음 → 블록을 눕힌 뒤 길이순으로 정렬해 주세요"
+            )
         slots = slots_left_to_right()
         if len(cands) > len(slots):
             return PlanResult(
@@ -196,7 +202,9 @@ def make_plan(intent, sticks, default_slot):
     return PlanResult(error=f"알 수 없는 동작: {intent.action}")
 
 
-def rematch(stick, new_sticks, tol=REMATCH_TOL_MM, len_tol=REMATCH_LEN_MM, *, require_pick_zone=True):
+def rematch(
+    stick, new_sticks, tol=REMATCH_TOL_MM, len_tol=REMATCH_LEN_MM, *, require_pick_zone=True
+):
     """앞 스냅샷의 stick과 같은 막대를 새 스냅샷에서 찾는다. 없으면 None.
 
     정렬 중 앞 막대를 집으면서 다른 막대를 건드렸을 수 있으므로,
