@@ -78,9 +78,27 @@ LEFT_IS_POSITIVE_X = True
 VOSK_MODEL_DIR = BASE_DIR / "models" / "vosk-model-small-ko-0.22"
 STT_DEVICE_NAME = "UFO Audio"  # 이 이름을 포함하는 마이크만 STT에 허용
 STT_DEVICE = None  # None = 허용 장치 중 자동 선택. 번호를 지정해도 이름을 확인한다.
-STT_MODE = "grammar_then_free"  # "grammar_then_free" | "free" | "grammar"
+STT_MODE = "grammar_then_free"  # Vosk 방식: "grammar_then_free" | "free" | "grammar"
+# 인식 엔진: "cloud"(OpenAI) | "vosk"
+#   cloud는 키·인터넷이 없거나 오류가 나면 CLOUD_FALLBACK_ENGINE으로 대신 인식
+STT_ENGINE = "cloud"
+CLOUD_FALLBACK_ENGINE = "vosk"  # 인터넷이 끊겼을 때 쓸 로컬 엔진
 STT_MAX_SECONDS = 8.0  # 누르고 있어도 이 시간이 지나면 녹음 종료
 STT_MIN_SECONDS = 0.4  # 이보다 짧은 녹음은 무시 (버튼 실수)
+
+# ============================================================
+# OpenAI (8단계, cloud.py) - 키는 환경변수 OPENAI_API_KEY 또는 final/.env
+#   (코드·config·GitHub에 절대 넣지 말 것)
+# ============================================================
+OPENAI_STT_MODEL = "gpt-transcribe"  # 음성 인식 모델
+OPENAI_INTENT_MODEL = "gpt-6-luna"  # 명령 해석 모델 (작고 빠른 모델)
+OPENAI_INTENT_PROMPT = "robot_command_v3.txt"  # final/prompts/ 안의 프롬프트 파일
+OPENAI_INTENT_EFFORT = "none"  # 추론 정도: none이 가장 빠름 (모델이 지원하지 않으면 low)
+OPENAI_TIMEOUT_S = 10.0  # 이보다 오래 걸리면 포기하고 로컬로
+LLM_INTENT = True  # LLM 명령 해석 사용 (키가 없으면 자동으로 규칙 파서만)
+# "llm_first": LLM이 먼저, 실패하면 규칙 (34문장 비교: 규칙만 21/34, LLM v3 33~34/34)
+# "rules_first": 규칙이 먼저, 못 알아들은 문장만 LLM (빠르고 싸지만 규칙이 틀리게 읽는 경우가 있음)
+INTENT_ORDER = "llm_first"
 
 # ============================================================
 # 음성 응답 (TTS, tts.py)
