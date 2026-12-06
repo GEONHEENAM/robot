@@ -33,6 +33,17 @@ import numpy as np
 # ============================================================
 # 공통 유틸
 # ============================================================
+def mean_hue(hsv):
+    """채도가 있는 픽셀의 원형 평균 H. 대표 색상이 없으면 None."""
+    hue = hsv[..., 0][hsv[..., 1] > 0]
+    if not hue.size:
+        return None
+    vector = np.exp(2j * np.pi * hue / 180).mean()
+    if abs(vector) <= 1e-6:
+        return None
+    return float(np.angle(vector) * 180 / (2 * np.pi)) % 180
+
+
 def normalize_angle(deg):
     """막대는 180° 대칭이므로 각도를 -90 이상 90 미만으로 맞춘다."""
     return (deg + 90.0) % 180.0 - 90.0
@@ -94,8 +105,11 @@ class Stick:
     x: float | None = None  # 로봇 베이스 좌표 (mm). 좌표 변환이 없으면 None
     y: float | None = None
     angle: float | None = None  # 로봇 좌표계 긴 축 각도 (deg, -90~90)
-    length: float | None = None  # 막대 길이 (mm)
+    length: float | None = None  # 카메라에서 본 규격의 긴 변 (mm)
     in_pick_zone: bool = False
+    width: float | None = None  # 막대 폭 (mm)
+    raw_box_px: np.ndarray | None = None  # 규격 사각형을 맞추기 전 검출 외곽
+    upright: bool = False  # 20×20 mm 정사각형 윗면으로 분류
 
     @property
     def has_robot_coords(self):
@@ -126,10 +140,12 @@ class PixelToRobot:
         return self._apply(self.H_inv, pts)
 
     @classmethod
-    def from_file(cls, path=config.HOMOGRAPHY_FILE):
-        p = Path(path)
+    def from_file(cls, path=None, *, frame_size=None):
+        p = config.HOMOGRAPHY_FILE if path is None else Path(path)
         if not p.exists():
             return None
+        if frame_size is not None:
+            check_calibration_frame_size(frame_size, p)
         H = np.load(p)
         if H.shape != (3, 3):
             raise ValueError(f"호모그래피 크기가 3x3이 아님: {H.shape}")
@@ -145,16 +161,35 @@ class PixelToRobot:
         return cls(cv2.getPerspectiveTransform(src, dst), is_dummy=True, source="임시 변환")
 
 
+def check_calibration_frame_size(frame_size, homography_file):
+    report = homography_file.with_name("calib_report.json")
+    if not report.is_file():
+        raise ValueError("기존 좌표 보정의 해상도 기록이 없습니다. 다시 보정하세요.")
+    metadata = json.loads(report.read_text(encoding="utf-8"))
+    saved_size = metadata.get("frame_size") if isinstance(metadata, dict) else None
+    if not isinstance(saved_size, list) or len(saved_size) != 2:
+        raise ValueError("기존 좌표 보정의 해상도 기록이 올바르지 않습니다. 다시 보정하세요.")
+    if tuple(saved_size) != tuple(frame_size):
+        old_w, old_h = saved_size
+        new_w, new_h = frame_size
+        raise ValueError(f"보정 {old_w}×{old_h} / 현재 영상 {new_w}×{new_h}. 다시 보정하세요.")
+
+
 def load_mapper(frame_w, frame_h):
-    """H.npy가 있으면 그것을, 없으면 (허용된 경우) 임시 변환을 돌려준다. 둘 다 아니면 None."""
+    """수신 해상도와 일치하는 보정 또는 실제 로봇에 쓰지 않는 임시 변환을 반환한다."""
+    reason = None
     try:
-        mapper = PixelToRobot.from_file()
+        mapper = PixelToRobot.from_file(frame_size=(frame_w, frame_h))
         if mapper is not None:
             return mapper
-    except (OSError, ValueError) as e:
-        print(f"[vision] 호모그래피 파일 오류 ({e})")
+    except (OSError, ValueError, np.linalg.LinAlgError) as e:
+        reason = str(e)
+        print(f"[vision] 좌표 보정 미적용 ({reason})")
     if config.ALLOW_DUMMY_HOMOGRAPHY:
-        return PixelToRobot.dummy(frame_w, frame_h)
+        mapper = PixelToRobot.dummy(frame_w, frame_h)
+        if reason:
+            mapper.source = f"임시 변환: {reason}"
+        return mapper
     return None
 
 
@@ -194,13 +229,66 @@ class Undistorter:
 # ============================================================
 # 막대 검출
 # ============================================================
-def _long_axis_ends(box):
-    """회전 사각형 꼭짓점 4개 → 긴 축 양 끝점 (짧은 변의 중점 2개)."""
+def _axis_ends(box):
+    """회전 사각형의 긴 축과 짧은 축 양 끝점."""
+    mids = (box + np.roll(box, -1, axis=0)) / 2
     d01 = np.linalg.norm(box[0] - box[1])
     d12 = np.linalg.norm(box[1] - box[2])
     if d01 >= d12:  # 0-1, 2-3이 긴 변 → 짧은 변은 1-2, 3-0
-        return (box[1] + box[2]) / 2, (box[3] + box[0]) / 2
-    return (box[0] + box[1]) / 2, (box[2] + box[3]) / 2
+        return mids[1], mids[3], mids[0], mids[2]
+    return mids[0], mids[2], mids[1], mids[3]
+
+
+BLOCK_WIDTH_MM = 20
+BLOCK_LENGTHS_MM = (BLOCK_WIDTH_MM, 40, 60, 80)
+BLOCK_SAMPLES_PER_MM = 2
+
+
+def _fit_block_box(points_xy, angle):
+    """검출 윤곽과 교집합 비율이 가장 큰 규격 사각형을 로봇 XY에서 찾는다."""
+    radians = math.radians(angle)
+    basis = np.array([[math.cos(radians), -math.sin(radians)],
+                      [math.sin(radians), math.cos(radians)]])
+    local = points_xy @ basis
+    longest = max(BLOCK_LENGTHS_MM)
+    # 한 블록의 최대 규격을 크게 넘는 덩어리는 탐색 영상 크기를 제한한다.
+    if not np.isfinite(local).all() or np.any(np.ptp(local, axis=0) > 2 * longest):
+        return None
+    scale = BLOCK_SAMPLES_PER_MM
+    padding = np.array([longest, BLOCK_WIDTH_MM]) * scale // 2
+    origin = np.floor(local.min(axis=0) * scale).astype(int) - padding
+    polygon = local * scale - origin
+    uppers = np.ceil(polygon.max(axis=0)).astype(int) + padding
+    mask = np.zeros((uppers[1] + 1, uppers[0] + 1), dtype=np.uint8)
+    cv2.fillPoly(mask, [np.rint(polygon).astype(np.int32)], 1)
+    moments = cv2.moments(mask, binaryImage=True)
+    area = moments["m00"]
+    if area == 0:
+        return None
+    centroid = np.array([moments["m10"], moments["m01"]]) / area
+    integral = cv2.integral(mask, sdepth=cv2.CV_32S)
+    height = BLOCK_WIDTH_MM * scale
+    best_score, best_box, best_length = -1.0, None, None
+    for length in BLOCK_LENGTHS_MM:
+        width = length * scale
+        overlap = (
+            integral[height:, width:] - integral[:-height, width:]
+            - integral[height:, :-width] + integral[:-height, :-width]
+        )
+        largest = overlap.max()
+        # IoU는 사각형 밖으로 튀어나온 마스크와 사각형 안의 빈 부분을 모두 평가한다.
+        score = largest / (area + width * height - largest)
+        if score <= best_score:
+            continue
+        rows, cols = np.nonzero(overlap == largest)
+        positions = np.column_stack((cols, rows))
+        half_size = (np.array([width, height]) - 1) / 2
+        nearest = np.argmin(np.sum((positions + half_size - centroid) ** 2, axis=1))
+        center = (positions[nearest] + half_size + origin) / scale
+        dx, dy = length / 2, BLOCK_WIDTH_MM / 2
+        corners = center + np.array([[-dx, -dy], [dx, -dy], [dx, dy], [-dx, dy]])
+        best_score, best_box, best_length = score, corners @ basis.T, length
+    return best_box, best_length
 
 
 class StickDetector:
@@ -247,6 +335,7 @@ class StickDetector:
         mask = self.make_mask(frame)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
+        calibrated = mapper is not None and not mapper.is_dummy
         found = []
         for c in contours:
             if cv2.contourArea(c) < self.params.min_area:
@@ -254,11 +343,14 @@ class StickDetector:
             rect = cv2.minAreaRect(c)
             (cx, cy), (w, h), _ = rect
             long_side, short_side = max(w, h), min(w, h)
-            if short_side < 1 or long_side / short_side < self.params.min_aspect:
+            if short_side < 1:
+                continue
+            passes_aspect = long_side / short_side >= self.params.min_aspect
+            if not calibrated and not passes_aspect:
                 continue
 
             box = cv2.boxPoints(rect)
-            a, b = _long_axis_ends(box)
+            a, b, c0, c1 = _axis_ends(box)
             # minAreaRect의 각도는 OpenCV 버전마다 규칙이 달라서 쓰지 않고 끝점으로 직접 계산
             ang_px = normalize_angle(math.degrees(math.atan2(b[1] - a[1], b[0] - a[0])))
             s = Stick(
@@ -273,11 +365,27 @@ class StickDetector:
             )
             if mapper is not None:
                 # 각도는 픽셀이 아니라 "로봇 좌표로 바꾼 끝점"으로 계산해야 정확하다
-                A, B = mapper.to_robot([a, b])
-                s.x = float((A[0] + B[0]) / 2)
-                s.y = float((A[1] + B[1]) / 2)
+                A, B, C, D = mapper.to_robot([a, b, c0, c1])
                 s.angle = normalize_angle(math.degrees(math.atan2(B[1] - A[1], B[0] - A[0])))
                 s.length = float(np.hypot(B[0] - A[0], B[1] - A[1]))
+                s.width = float(np.linalg.norm(D - C))
+                s.x, s.y = map(float, (A + B) / 2)
+                if calibrated:
+                    fit = _fit_block_box(mapper.to_robot(c), s.angle)
+                    if fit is None:
+                        continue
+                    fixed_box, s.length = fit
+                    s.width = float(BLOCK_WIDTH_MM)
+                    s.upright = s.length == BLOCK_WIDTH_MM
+                    if not (s.upright or passes_aspect):
+                        continue
+                    center = fixed_box.mean(axis=0)
+                    ends = np.array([(fixed_box[0] + fixed_box[3]) / 2,
+                                     (fixed_box[1] + fixed_box[2]) / 2])
+                    center_px, a_px, b_px = mapper.to_pixel([center, *ends])
+                    s.raw_box_px, s.box_px = s.box_px, mapper.to_pixel(fixed_box)
+                    s.x, s.y = map(float, center)
+                    s.center_px, s.end_a_px, s.end_b_px = map(tuple, (center_px, a_px, b_px))
                 s.in_pick_zone = in_pick_zone(s.x, s.y)
             found.append(s)
 
@@ -295,6 +403,7 @@ COLOR_OUT = (150, 150, 150)  # 집기 영역 밖 막대
 COLOR_TARGET = (0, 140, 255)  # 선택된 막대
 COLOR_ZONE = (255, 200, 0)  # 집기 영역 경계
 COLOR_SLOT = (255, 0, 255)  # 놓기 칸
+COLOR_RAW_BOX = (0, 220, 255)
 
 
 def _text(img, s, org, color, scale=0.55, bg=True):
@@ -306,22 +415,23 @@ def _text(img, s, org, color, scale=0.55, bg=True):
     cv2.putText(img, s, (x, y), font, scale, color, 1, cv2.LINE_AA)
 
 
-def draw_detections(img, sticks, mapper=None, target=None, info_lines=(), targets=()):
+def draw_detections(img, sticks, mapper=None, target=None, info_lines=(), targets=(), *, show_raw_box=False):
     """img(BGR 또는 마스크) 위에 검출 결과를 그린 복사본을 돌려준다.
 
     target  : 수동 선택한 막대 1개 (TARGET 표시)
     targets : 음성/텍스트 명령의 실행 계획 [(막대, "1: -> P1"), ...] (여러 개 가능)
+    show_raw_box : 규격 사각형과 원본 검출 외곽 비교
     """
     out = img.copy() if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
 
     if mapper is not None:
         (x0, x1), (y0, y1) = config.PICK_X_RANGE, config.PICK_Y_RANGE
         zone = mapper.to_pixel([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).astype(np.int32)
+        slots = mapper.to_pixel(list(config.PLACE_SLOTS.values()))
         cv2.polylines(out, [zone], True, COLOR_ZONE, 2)
         top_left = zone[np.argmin(zone.sum(axis=1))]  # 화면에서 왼쪽 위 꼭짓점에 라벨
         _text(out, "PICK ZONE", top_left + np.array([4, 18]), COLOR_ZONE, 0.5)
-        for n, (sx, sy) in config.PLACE_SLOTS.items():
-            u, v = mapper.to_pixel([[sx, sy]])[0]
+        for n, (u, v) in zip(config.PLACE_SLOTS, slots, strict=True):
             cv2.circle(out, (int(u), int(v)), 18, COLOR_SLOT, 2)
             _text(out, f"P{n}", (u - 12, v - 24), COLOR_SLOT)
 
@@ -334,13 +444,16 @@ def draw_detections(img, sticks, mapper=None, target=None, info_lines=(), target
         c = (int(s.center_px[0]), int(s.center_px[1]))
         cv2.circle(out, c, 4, color, -1)
         if s.has_robot_coords:
-            label = f"#{s.idx} {s.length:.0f}mm"
+            label = f"#{s.idx} 20x20 top" if s.upright else f"#{s.idx} {s.length:.0f}mm"
             sub = f"({s.x:.0f},{s.y:.0f}) {s.angle:+.0f}deg"
         else:
             label = f"#{s.idx} {s.length_px:.0f}px"
             sub = f"{s.angle_px:+.0f}deg"
         _text(out, label, (c[0] + 8, c[1] - 8), color)
         _text(out, sub, (c[0] + 8, c[1] + 14), color, 0.45)
+        if show_raw_box and s.raw_box_px is not None:
+            corners_px = np.rint(s.raw_box_px).astype(np.int32)
+            cv2.polylines(out, [corners_px], True, COLOR_RAW_BOX, 1, cv2.LINE_AA)
 
     if target is not None:
         cv2.polylines(out, [target.box_px.astype(np.int32)], True, COLOR_TARGET, 4)

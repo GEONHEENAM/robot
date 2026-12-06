@@ -55,7 +55,8 @@ class Step:
     slot: int
 
     def label(self):
-        return f"#{self.stick.idx} ({self.stick.length:.0f}mm) → P{self.slot}"
+        size = "윗면 20×20 mm" if getattr(self.stick, "upright", False) else f"{self.stick.length:.0f}mm"
+        return f"#{self.stick.idx} ({size}) → P{self.slot}"
 
 
 @dataclass
@@ -119,6 +120,8 @@ def _select(target, cands):
         return order[mid], None, None
 
     if kind == "length":
+        if len(cands) > 1 and any(getattr(s, "upright", False) for s in cands):
+            return None, "세운 블록의 길이를 확인할 수 없음 → 위치나 번호로 선택해 주세요", None
         order = sorted(cands, key=lambda s: s.length, reverse=(val == "longest"))
         if len(order) >= 2 and abs(order[0].length - order[1].length) < AMBIG_LEN_MM:
             word = "긴" if val == "longest" else "짧은"
@@ -172,6 +175,8 @@ def make_plan(intent, sticks, default_slot):
         return PlanResult(plan)
 
     if intent.action == "SORT":
+        if len(cands) > 1 and any(getattr(s, "upright", False) for s in cands):
+            return PlanResult(error="세운 블록의 길이를 확인할 수 없음 → 블록을 눕힌 뒤 길이순으로 정렬해 주세요")
         slots = slots_left_to_right()
         if len(cands) > len(slots):
             return PlanResult(
@@ -191,7 +196,7 @@ def make_plan(intent, sticks, default_slot):
     return PlanResult(error=f"알 수 없는 동작: {intent.action}")
 
 
-def rematch(stick, new_sticks, tol=REMATCH_TOL_MM, len_tol=REMATCH_LEN_MM):
+def rematch(stick, new_sticks, tol=REMATCH_TOL_MM, len_tol=REMATCH_LEN_MM, *, require_pick_zone=True):
     """앞 스냅샷의 stick과 같은 막대를 새 스냅샷에서 찾는다. 없으면 None.
 
     정렬 중 앞 막대를 집으면서 다른 막대를 건드렸을 수 있으므로,
@@ -199,7 +204,7 @@ def rematch(stick, new_sticks, tol=REMATCH_TOL_MM, len_tol=REMATCH_LEN_MM):
     """
     best, best_d = None, None
     for s in new_sticks:
-        if not (s.has_robot_coords and s.in_pick_zone):
+        if not s.has_robot_coords or (require_pick_zone and not s.in_pick_zone):
             continue
         d = float(np.hypot(s.x - stick.x, s.y - stick.y))
         if d <= tol and abs(s.length - stick.length) <= len_tol and (best_d is None or d < best_d):
