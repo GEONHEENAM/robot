@@ -19,7 +19,7 @@
 PORT_NUM = 9000
 
 # Home position
-HOME = posj(-90, 0, -90, 0, -90, 0)
+HOME = posj(-90, 30, -120, 0, -90, 0)
 
 # Task 2 Params
 MEAS_UP = [
@@ -40,7 +40,8 @@ MIN_DEPTH = 7.5
 # Force Params
 STX = [3000, 3000, 10, 200, 200, 200]
 Z_FORCE = 20.0
-CONTACT_FORCE = 5.0
+CONTACT_FORCE = 7.5
+PICK_CONTACT_HOLD_S = 0.0
 
 # Speed Params
 VJ, AJ = 30, 60
@@ -60,7 +61,7 @@ GRIP_OFFSET = 0.0                  # 접촉 높이보다 더 내려가서 잡을
 
 # P1~P3의 비어 있는 놓기 면을 시작 시 한 번씩 측정한다.
 # 기존 PLACE_UP 접근 Z에서 힘 제어로 접촉을 탐색한다.
-PLACE_PROBE_MIN_Z = 2.0  # BASE 기준 TCP 절대 높이. 놓기 마진 PLACE_MARGIN과 별개.
+PLACE_PROBE_MIN_Z = 0.0  # BASE 기준 TCP 절대 높이. 놓기 마진 PLACE_MARGIN과 별개.
 PLACE_PROBE_FORCE = 8.0
 PLACE_PROBE_RETRACT_V = 30.0
 PLACE_PROBE_A = 20.0
@@ -164,7 +165,7 @@ def with_z(p, z):
 
 def probe_place_surface(place):
     """접촉 TCP Z와 정상 복귀 후 소켓 연결 가능 여부를 반환한다."""
-    start_z = place[2]
+    start_z = place[2]-90
     if not start_z > PLACE_PROBE_MIN_Z + 1.0:
         return None, False
     approach = with_z(place, start_z)
@@ -304,10 +305,10 @@ def TASK1():
     task1_pick_place(T1_HOME_2, T1_PICK_UP_2, T1_PLACE_UP_2)
 
 
-# PICK 하강 진단용. 계측값은 TOOL 좌표계에서 읽고, 상승 복귀 후 전송한다.
-def read_pick_wrench():
+# PICK 하강 진단용. 계측값은 상승 복귀 후 전송한다.
+def read_pick_wrench(ref=DR_TOOL):
     try:
-        wrench = get_tool_force(DR_TOOL)
+        wrench = get_tool_force(ref)
         if len(wrench) == 6:
             return wrench
     except Exception:
@@ -337,7 +338,7 @@ def send_pick_wrench(before, after, pose):
 
 
 # Task 2: Height Measurement - Alignment - Pick and Place
-def height_measurement(job_id, p_up):
+def height_measurement(job_id, p_up, contact_hold_s=0.0):
     move_jx(p_up)
     if job_id == 0:
         before = read_pick_wrench()
@@ -350,13 +351,33 @@ def height_measurement(job_id, p_up):
     wait(0.2)
 
     contact = False
+    contact_started = None
 
     while True:
-        if check_force_condition(DR_AXIS_Z, min = CONTACT_FORCE, max = CONTACT_FORCE + 5, ref = DR_BASE):
-            contact = True
-            break
+        if job_id == 0:
+            base_wrench = read_pick_wrench(DR_BASE)
+            if base_wrench is None:
+                break
+            force_condition_met = abs(base_wrench[2]) >= CONTACT_FORCE
+        else:
+            force_condition_met = check_force_condition(DR_AXIS_Z, min=CONTACT_FORCE, ref=DR_BASE)
+
+        if force_condition_met:
+            if contact_hold_s == 0.0:
+                contact = True
+                break
+            now = get_system_time()
+            if contact_started is None:
+                contact_started = now
+            elif now - contact_started >= contact_hold_s:
+                contact = True
+        else:
+            contact_started = None
         cur, _ = get_current_posx(DR_BASE)
         if cur[2] < Z_LIMIT:
+            contact = False
+            break
+        if contact:
             break
         wait(0.01)
 
@@ -372,7 +393,17 @@ def height_measurement(job_id, p_up):
 
     move_l(p_up)
     if job_id == 0:
+        if base_wrench is None:
+            send_msg("ERROR,{0},base wrench unavailable".format(job_id))
+            return None
         log_pick_descent(contact, contact_z, before, after)
+        if contact:
+            send_msg(
+                "PICK CONTACT TORQUE,z_base={0:.2f},base_Fz={1:+.3f},"
+                "base_Mx={2:+.3f},base_My={3:+.3f},base_Mz={4:+.3f}".format(
+                    contact_z, base_wrench[2], base_wrench[3], base_wrench[4], base_wrench[5]
+                )
+            )
 
     if not contact:
         send_msg("ERROR,{0},no contact".format(job_id))
@@ -478,7 +509,7 @@ def pick_xy(x, y, ang, slot):
     send_msg("PICK Accepted,{0:.1f},{1:.1f},yaw {2:.1f},slot {3}".format(x, y, c, slot))
 
     grip_off()
-    h = height_measurement(0, up)        # 퀴즈3 함수 재사용: up 이동 → 힘 접촉 → up 복귀
+    h = height_measurement(0, up, contact_hold_s=PICK_CONTACT_HOLD_S)
     if h is None:                        # height_measurement가 이미 ERROR를 보냄
         go_home()
         return False

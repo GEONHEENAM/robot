@@ -19,7 +19,7 @@
 PORT_NUM = 9000
 
 # Home position
-HOME = posj(-90, 0, -90, 0, -90, 0)
+HOME = posj(-90, 30, -120, 0, -90, 0)
 
 # Task 2 Params
 MEAS_UP = [
@@ -49,8 +49,8 @@ VL_DOWN = 50
 
 # ---------------- [최종 프로젝트 설정] ----------------
 APPROACH_Z = 100.0                 # 막대 위 접근 높이 (MEAS_UP과 같은 100 mm)
-PICK_X_RANGE = [-250.0, 250.0]     # config.py PICK_X_RANGE와 같게
-PICK_Y_RANGE = [270.0, 570.0]      # config.py PICK_Y_RANGE와 같게
+PICK_X_RANGE = [-251.0, 249.0]     # config.py PICK_X_RANGE와 같게
+PICK_Y_RANGE = [267.0, 567.0]      # config.py PICK_Y_RANGE와 같게
 CALIB_MARGIN = 50.0                # MOVEXY는 집기 영역보다 이만큼 넓게 허용
 CALIB_MIN_Z = 5.0                  # MOVEXY 최저 높이 (테이블 충돌 방지)
 TOOL_A, TOOL_B = 0.0, -180.0       # 퀴즈3 MEAS_UP 자세 (A, B)
@@ -60,7 +60,7 @@ GRIP_OFFSET = 0.0                  # 접촉 높이보다 더 내려가서 잡을
 
 # P1~P3의 비어 있는 놓기 면을 시작 시 한 번씩 측정한다.
 # 기존 PLACE_UP 접근 Z에서 힘 제어로 접촉을 탐색한다.
-PLACE_PROBE_MIN_Z = 2.0  # BASE 기준 TCP 절대 높이. 놓기 마진 PLACE_MARGIN과 별개.
+PLACE_PROBE_MIN_Z = 0.0  # BASE 기준 TCP 절대 높이. 놓기 마진 PLACE_MARGIN과 별개.
 PLACE_PROBE_FORCE = 8.0
 PLACE_PROBE_RETRACT_V = 30.0
 PLACE_PROBE_A = 20.0
@@ -164,7 +164,7 @@ def with_z(p, z):
 
 def probe_place_surface(place):
     """접촉 TCP Z와 정상 복귀 후 소켓 연결 가능 여부를 반환한다."""
-    start_z = place[2]
+    start_z = place[2] - 90
     if not start_z > PLACE_PROBE_MIN_Z + 1.0:
         return None, False
     approach = with_z(place, start_z)
@@ -242,9 +242,8 @@ def measure_place_surfaces():
             tp_log("[PLACE CAL] P{0} measured Z leaves no release clearance".format(i + 1))
             return [], False
         heights.append(z)
-    lowest = min(heights)
     for i in range(len(heights)):
-        margin = PLACE_MARGIN + heights[i] - lowest
+        margin = heights[i]
         tp_log("[PLACE CAL] P{0} Z={1:.2f}, margin={2:.2f} mm".format(i + 1, heights[i], margin))
     return heights, True
 
@@ -318,7 +317,7 @@ def height_measurement(job_id, p_up):
     contact = False
 
     while True:
-        if check_force_condition(DR_AXIS_Z, min = CONTACT_FORCE, max = CONTACT_FORCE + 5, ref = DR_BASE):
+        if check_force_condition(DR_AXIS_Z, min=CONTACT_FORCE, ref=DR_BASE):
             contact = True
             break
         cur, _ = get_current_posx(DR_BASE)
